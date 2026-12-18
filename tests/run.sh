@@ -1,0 +1,35 @@
+#!/bin/sh
+# carm test runner. Usage: sh tests/run.sh   (after `make`)
+#   tests/cases/NAME.rb      must compile and print exactly NAME.expected
+#   tests/errors/NAME.rb     must be rejected with a diagnostic (non-zero exit, message on stderr)
+CARM=${CARM:-build/carm}
+T=${TMPDIR:-/tmp}/carm-tests.$$
+mkdir -p "$T"
+pass=0; fail=0
+
+for src in tests/cases/*.rb; do
+  name=$(basename "$src" .rb)
+  if ! "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then
+    echo "FAIL $name: build"; cat "$T/$name.err"; fail=$((fail+1)); continue
+  fi
+  "$T/$name" > "$T/$name.out"
+  status=$?
+  if [ $status -ne 0 ]; then echo "FAIL $name: exit status $status"; fail=$((fail+1)); continue; fi
+  if cmp -s "$T/$name.out" "tests/cases/$name.expected"; then pass=$((pass+1)); else echo "FAIL $name: output differs"; diff "tests/cases/$name.expected" "$T/$name.out" | head; fail=$((fail+1)); fi
+done
+
+for src in tests/errors/*.rb; do
+  name=$(basename "$src" .rb)
+  if "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then
+    echo "FAIL $name: expected a compile error"; fail=$((fail+1)); continue
+  fi
+  if [ -s "$T/$name.err" ] && grep -q "$name.rb:1:" "$T/$name.err"; then pass=$((pass+1)); else echo "FAIL $name: missing located diagnostic"; cat "$T/$name.err"; fail=$((fail+1)); fi
+done
+
+# `carm run` and `carm ir`
+out=$("$CARM" run tests/cases/hello.rb) && [ "$out" = "Hello, World!" ] && pass=$((pass+1)) || { echo "FAIL run"; fail=$((fail+1)); }
+"$CARM" ir tests/cases/hello.rb | grep -q "func @main" && pass=$((pass+1)) || { echo "FAIL ir"; fail=$((fail+1)); }
+
+rm -rf "$T"
+echo "carm tests: $pass passed, $fail failed"
+[ $fail -eq 0 ]
