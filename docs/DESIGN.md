@@ -15,8 +15,13 @@ Ruby の AOT コンパイラ。既存の gem を含めて単一の実行ファ�
 - **パーサ**: Prism(`third_party/prism`)。生成済みソースを取り込み済みで、ビルドに Ruby は不要。
 - **バックエンド**: Raicho(`vendor/raicho` サブモジュール)。x86-64 / AArch64 / RISC-V 64、ELF / PE / Mach-O。
 - **ランタイム**: C で書く(`runtime/`)。オブジェクトモデル、GC、String / Array / Hash、Fiber など。
-  Raicho の実行ファイルは libc を持たず `rt_write` / `rt_exit` のみなので、libc 相当をどう用意するかが設計判断になる。
-  `rcc`(github.com/raicho-ir/rcc)が C から Raicho IR を作れるなら、ランタイムも IR にして link できる。
+  rcc(github.com/raicho-ir/rcc)は Raicho 上の C99/C11 コンパイラで、Lua や QuickJS をコンパイルできる実績がある。
+  ランタイムは rcc で `.o` にし、carm が出す IR は `raicho cc` で `.o` にして、最後にリンクする。
+  実験で、IR 側の `.o` と rcc 製の C ランタイム(malloc / printf を使用)を `cc -static` でリンクし、
+  単一の静的実行ファイルが動くことを確認した(rcc の `-static` は無視されて動的リンクになるため、
+  最終リンクは carm が `cc -static` を呼ぶ)。
+  Raicho 内蔵リンカの libc なしの実行ファイルは M0 / M1a の範囲で使い、ランタイムが入る段階からはこの経路に移る。
+  将来、システムの C ツールチェーンへの依存をなくすなら、musl を rcc でコンパイルして同梱する。
 - **GC**: Raicho にスタックマップがないため、最初は保守的スタックスキャンの mark-sweep。
 - **値表現**: CRuby と同様のタグ付き 64bit。型が確定する箇所は Integer / Float を直接演算し、それ以外はインラインキャッシュ付き動的ディスパッチ。
 - **gem の束ね**: `Gemfile.lock` から全 gem を解決し、`require` を静的に追跡して IR 化する。文字列を組み立てる動的 require は候補ファイルを同梱して実行時に解決する。
