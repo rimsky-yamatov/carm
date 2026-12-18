@@ -1,0 +1,3 @@
+[submodule "vendor/raicho"]
+	path = vendor/raicho
+	url = https://github.com/raicho-ir/raicho.git
