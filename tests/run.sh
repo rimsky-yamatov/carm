@@ -1,7 +1,9 @@
 #!/bin/sh
 # carm test runner. Usage: sh tests/run.sh   (after `make`)
 #   tests/cases/NAME.rb      must compile and print exactly NAME.expected
-#   tests/errors/NAME.rb     must be rejected with a diagnostic (non-zero exit, message on stderr)
+#   tests/errors/NAME.rb     must be rejected with a located diagnostic (non-zero exit, FILE:LINE: message)
+#   tests/runtime/NAME.rb    must compile, print NAME.expected, exit 1 and mention NAME.stderr on stderr
+# The expected output of tests/cases comes from the reference Ruby implementation.
 CARM=${CARM:-build/carm}
 T=${TMPDIR:-/tmp}/carm-tests.$$
 mkdir -p "$T"
@@ -23,7 +25,15 @@ for src in tests/errors/*.rb; do
   if "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then
     echo "FAIL $name: expected a compile error"; fail=$((fail+1)); continue
   fi
-  if [ -s "$T/$name.err" ] && grep -q "$name.rb:1:" "$T/$name.err"; then pass=$((pass+1)); else echo "FAIL $name: missing located diagnostic"; cat "$T/$name.err"; fail=$((fail+1)); fi
+  if [ -s "$T/$name.err" ] && grep -q "$name.rb:[0-9]*:" "$T/$name.err"; then pass=$((pass+1)); else echo "FAIL $name: missing located diagnostic"; cat "$T/$name.err"; fail=$((fail+1)); fi
+done
+
+for src in tests/runtime/*.rb; do
+  name=$(basename "$src" .rb)
+  if ! "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then echo "FAIL $name: build"; cat "$T/$name.err"; fail=$((fail+1)); continue; fi
+  "$T/$name" > "$T/$name.out" 2> "$T/$name.rt"
+  status=$?
+  if [ $status -eq 1 ] && cmp -s "$T/$name.out" "tests/runtime/$name.expected" && grep -q "$(cat tests/runtime/$name.stderr)" "$T/$name.rt"; then pass=$((pass+1)); else echo "FAIL $name: status=$status"; cat "$T/$name.rt"; fail=$((fail+1)); fi
 done
 
 # `carm run` and `carm ir`
