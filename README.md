@@ -9,10 +9,16 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 
 ## Status
 
-**Milestone 0 (walking skeleton).** The whole pipeline works end to end, but the accepted
-language is tiny: top-level `puts` / `print` calls whose arguments are string literals or
-non-negative integer literals. Anything else is rejected with a located error rather than
-miscompiled. See [docs/DESIGN.md](docs/DESIGN.md) for the plan.
+**Milestone 1a: a statically typed subset.** Supported today:
+
+- Integer (64-bit) literals and arithmetic with Ruby semantics (`/` floors, `%` takes the sign of the divisor), comparisons, `true` / `false` / `nil`, `&&` `||` `!` `and` `or`
+- local variables and `+=` style assignment
+- `if` / `elsif` / `else` / `unless` (also as modifiers and as expressions), ternary, `while` / `until`, `break` / `next`
+- methods with required Integer parameters, `return`, recursion, `puts` / `print` of Integers and string literals
+
+Everything else is rejected with a located error rather than miscompiled. Known gaps: Integer
+overflow aborts the program (no bignum yet), and there are no strings, arrays, blocks or classes
+yet. Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build
 
@@ -34,10 +40,13 @@ carm ir FILE.rb                print the generated Raicho IR
 ```
 
 ```
-$ cat hello.rb
-puts "Hello, World!"
-$ build/carm build hello.rb && ./hello
-Hello, World!
+$ cat fib.rb
+def fib(n)
+  n < 2 ? n : fib(n - 1) + fib(n - 2)
+end
+puts fib(30)
+$ build/carm build fib.rb && ./fib
+832040
 ```
 
 `carm` finds the Raicho CLI through `$CARM_RAICHO`, then next to the `carm` binary, then `$PATH`.
