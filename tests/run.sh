@@ -40,6 +40,10 @@ done
 out=$("$CARM" run tests/cases/hello.rb) && [ "$out" = "Hello, World!" ] && pass=$((pass+1)) || { echo "FAIL run"; fail=$((fail+1)); }
 "$CARM" ir tests/cases/hello.rb | grep -q "func @main" && pass=$((pass+1)) || { echo "FAIL ir"; fail=$((fail+1)); }
 
+# linker selection
+"$CARM" linkers | grep -q "^builtin" && pass=$((pass+1)) || { echo "FAIL linkers"; fail=$((fail+1)); }
+"$CARM" build --linker nope tests/cases/hello.rb -o "$T/x" 2>/dev/null; [ $? -eq 2 ] && pass=$((pass+1)) || { echo "FAIL unknown linker"; fail=$((fail+1)); }
+
 rm -rf "$T"
 echo "carm tests: $pass passed, $fail failed"
 [ $fail -eq 0 ]

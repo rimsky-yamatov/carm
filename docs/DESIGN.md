@@ -28,6 +28,25 @@ Ruby の AOT コンパイラ。既存の gem を含めて単一の実行ファ�
 - **eval**: 実行ファイルに Prism + carm フロントエンド + Raicho JIT(現状 x86-64 Linux のみ)を埋め込む。
 - **C 拡張 gem**: CRuby C API の主要部分を自前で提供し、静的リンクする。最後に着手する。
 
+## リンカの差し替え構成
+
+生成コードが依存するのは `runtime/include/carm_rt.h` の関数だけ(現状は `rt_write` / `rt_exit`)。
+最終リンクは `src/link.c` のバックエンド表で選ぶ。
+
+| backend | 内容 |
+|---------|------|
+| builtin | Raicho 内蔵リンカ(`raicho exe`)。`rt_write` / `rt_exit` は Raicho が提供する。libc なしの静的実行ファイル。 |
+| cc | `raicho cc` の `.o` と、rcc で作った `libcarmrt.a` をシステムの C コンパイラでリンクする(まず `-static`、駄目なら動的)。 |
+| native | 予約。Raicho / rcc が C ライブラリを自力でリンクできるようになったら、この 1 エントリを実装して既定にする。 |
+
+`link_auto` は、ランタイムを必要としないプログラムなら builtin、必要なら native → cc の順に選ぶ。
+OS 依存部分は `runtime/src/platform_<os>.c` に分け、`libcarmrt.a` に入れる。現状は POSIX(libc の薄いラッパ)のみ。
+
+### Windows 向けの方針(未実装)
+Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを自力で解決するため、cc なしで作れる見込み。
+`platform_win32.c` を kernel32(`VirtualAlloc` / `WriteFile` / `ExitProcess`)で書き、builtin 系で完結させる。
+実機 Windows(または Wine)で検証できてから入れる。ドライバ側(`/proc/self/exe`、`posix_spawn`、`mkdtemp`)も Windows 用の抽象化が要る。
+
 ## マイルストーン
 
 | # | 内容 | 状態 |

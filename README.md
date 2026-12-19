@@ -5,6 +5,7 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 - Written in C11.
 - Parser: [Prism](https://github.com/ruby/prism) (vendored in `third_party/prism`, generated sources included, no Ruby needed to build).
 - Backend: [Raicho](https://github.com/raicho-ir/raicho) IR (git submodule in `vendor/raicho`). No LLVM.
+- Runtime: C, compiled by [rcc](https://github.com/raicho-ir/rcc) (git submodule in `vendor/rcc`).
 - Goal: compile Ruby programs together with the gems they use into one executable.
 
 ## Status
@@ -25,7 +26,7 @@ yet. Output is checked against the reference Ruby implementation. See [docs/DESI
 ```
 git clone --recurse-submodules https://github.com/rimsky-yamatov/carm.git
 cd carm
-make          # build/carm and build/raicho
+make          # build/carm, build/raicho, build/rcc and build/libcarmrt.a
 make check    # test suite
 ```
 
@@ -37,7 +38,16 @@ Requirements: a C11 compiler and make. Linux x86-64 for now (the executables are
 carm build [-o OUT] FILE.rb    compile to a single executable
 carm run FILE.rb               build to a temporary file and run it
 carm ir FILE.rb                print the generated Raicho IR
+carm linkers                   list linker backends and whether they are available
 ```
+
+Linker backends (`--linker NAME` or `$CARM_LINKER`):
+
+| name | what it does |
+|------|--------------|
+| `builtin` | Raicho's own linker: a static executable without a C library. Default for programs that need no runtime. |
+| `cc` | Raicho object + the rcc-built runtime library, linked by the system C compiler (`-static` when possible). |
+| `native` | Reserved for a Raicho/rcc linker that links C libraries itself. Not available yet. |
 
 ```
 $ cat fib.rb
