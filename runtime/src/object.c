@@ -161,11 +161,19 @@ VALUE carm_rt_push(VALUE r, VALUE v) {
 static int val_eq(VALUE a, VALUE b) {
     if (a == b) return 1;
     carm_str *x = str_of(a), *y = str_of(b);
-    if (x && y) return x->len == y->len && memcmp(x->p, y->p, (size_t)x->len) == 0;
+    if (x != NULL) {
+        if (y == NULL) return 0;
+        if (x->len != y->len) return 0;
+        if (memcmp(x->p, y->p, (size_t)x->len) != 0) return 0;
+        return 1;
+    }
     carm_arr *p = arr_of(a), *q = arr_of(b);
-    if (p && q) {
+    if (p != NULL) {
+        if (q == NULL) return 0;
         if (p->len != q->len) return 0;
-        for (int64_t i = 0; i < p->len; i++) if (!val_eq(p->p[i], q->p[i])) return 0;
+        for (int64_t i = 0; i < p->len; i++) {
+            if (!val_eq(p->p[i], q->p[i])) return 0;
+        }
         return 1;
     }
     return 0;
@@ -175,13 +183,25 @@ VALUE carm_rt_eq(VALUE a, VALUE b) { return V_BOOL(val_eq(a, b)); }
 VALUE carm_rt_ne(VALUE a, VALUE b) { return V_BOOL(!val_eq(a, b)); }
 
 static int val_cmp(VALUE a, VALUE b) {
-    if (V_IS_FIX(a) && V_IS_FIX(b)) return V_UNFIX(a) < V_UNFIX(b) ? -1 : V_UNFIX(a) > V_UNFIX(b);
+    if (V_IS_FIX(a)) {
+        if (V_IS_FIX(b)) {
+            int64_t i = V_UNFIX(a), j = V_UNFIX(b);
+            if (i < j) return -1;
+            if (i > j) return 1;
+            return 0;
+        }
+    }
     carm_str *x = str_of(a), *y = str_of(b);
-    if (x && y) {
-        int64_t n = x->len < y->len ? x->len : y->len;
-        int c = memcmp(x->p, y->p, (size_t)n);
-        if (c) return c < 0 ? -1 : 1;
-        return x->len < y->len ? -1 : x->len > y->len;
+    if (x != NULL) {
+        if (y != NULL) {
+            int64_t n = x->len < y->len ? x->len : y->len;
+            int c = memcmp(x->p, y->p, (size_t)n);
+            if (c < 0) return -1;
+            if (c > 0) return 1;
+            if (x->len < y->len) return -1;
+            if (x->len > y->len) return 1;
+            return 0;
+        }
     }
     carm_die("ArgumentError: comparison failed");
 }
@@ -301,7 +321,14 @@ VALUE carm_rt_inspect(VALUE v) {
 static void emit(VALUE s, int nl) {
     carm_str *x = str_of(s);
     if (x->len) rt_write(1, x->p, x->len);
-    if (nl && !(x->len > 0 && x->p[x->len - 1] == '\n')) rt_write(1, "\n", 1);
+    int add_nl = 0;
+    if (nl != 0) {
+        add_nl = 1;
+        if (x->len > 0) {
+            if (x->p[x->len - 1] == '\n') add_nl = 0;
+        }
+    }
+    if (add_nl) rt_write(1, "\n", 1);
 }
 
 static void puts_value(VALUE v) {

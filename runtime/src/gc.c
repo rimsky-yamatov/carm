@@ -115,7 +115,12 @@ static void collect(void) {
 void carm_rt_init(void *base) {
     stack_base = base;
     const char *s = getenv("CARM_GC_STRESS");
-    stress = s && *s && *s != '0';
+    stress = 0;
+    if (s != NULL) {
+        if (*s != 0) {
+            if (*s != '0') stress = 1;
+        }
+    }
 }
 
 void *carm_alloc_obj(int type, size_t size) {
