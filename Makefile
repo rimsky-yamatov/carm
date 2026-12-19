@@ -10,7 +10,10 @@ CARM_OBJS  := $(CARM_SRCS:src/%.c=$(BUILD)/obj/carm/%.o)
 PRISM_CFLAGS := -std=c99 -O2 -fvisibility=hidden -w -Ithird_party/prism/include
 CARM_CFLAGS  := -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -Ithird_party/prism/include
 
-all: $(BUILD)/carm $(BUILD)/raicho
+RT_SRCS := runtime/src/platform_posix.c
+RT_OBJS := $(RT_SRCS:runtime/src/%.c=$(BUILD)/obj/rt/%.o)
+
+all: $(BUILD)/carm $(BUILD)/raicho $(BUILD)/rcc $(BUILD)/libcarmrt.a
 
 $(BUILD)/carm: $(CARM_OBJS) $(BUILD)/libprism.a
 	$(CC) $(CARM_OBJS) $(BUILD)/libprism.a -o $@
@@ -34,6 +37,23 @@ $(BUILD)/raicho: vendor/raicho/Makefile
 
 vendor/raicho/Makefile:
 	git submodule update --init --recursive vendor/raicho
+
+# rcc (C compiler on the Raicho backend) builds the runtime library.
+$(BUILD)/rcc: vendor/rcc/Makefile
+	$(MAKE) -C vendor/rcc
+	@mkdir -p $(BUILD)
+	cp vendor/rcc/build/rcc $@
+
+vendor/rcc/Makefile:
+	git submodule update --init --recursive vendor/rcc
+
+$(BUILD)/obj/rt/%.o: runtime/src/%.c $(BUILD)/rcc runtime/include/carm_rt.h
+	@mkdir -p $(dir $@)
+	$(BUILD)/rcc -c -O2 -Iruntime/include $< -o $@
+
+$(BUILD)/libcarmrt.a: $(RT_OBJS)
+	rm -f $@
+	ar rcs $@ $^
 
 check: all
 	sh tests/run.sh

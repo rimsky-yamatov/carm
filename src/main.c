@@ -4,18 +4,15 @@
  * Pipeline: Ruby source -> Prism AST -> Raicho IR (.rcht) -> `raicho exe` -> executable.
  */
 #include <errno.h>
-#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "buf.h"
 #include "gen.h"
-
-extern char **environ;
+#include "link.h"
 
 /* ---------- driver ---------- */
 
@@ -33,18 +30,9 @@ static uint8_t *read_file(const char *path, size_t *len) {
     return (uint8_t *)b.p;
 }
 
-static int run_cmd(char *const argv[]) {
-    pid_t pid;
-    int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
-    if (rc != 0) { fprintf(stderr, "carm: cannot run %s: %s\n", argv[0], strerror(rc)); return -1; }
-    int status;
-    if (waitpid(pid, &status, 0) < 0) return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-/* raicho is looked up via $CARM_RAICHO, next to the carm binary, then $PATH. */
-static char *find_raicho(void) {
-    const char *env = getenv("CARM_RAICHO");
+/* Tool lookup: $ENV, then next to the carm binary, then (for programs) $PATH. */
+static char *find_tool(const char *envvar, const char *name, int fallback_path) {
+    const char *env = getenv(envvar);
     if (env && *env) return strdup(env);
     char self[4096];
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -54,31 +42,55 @@ static char *find_raicho(void) {
         if (slash) {
             *slash = 0;
             buf_t b = {0};
-            buf_printf(&b, "%s/raicho", self);
-            if (access(b.p, X_OK) == 0) return b.p;
+            buf_printf(&b, "%s/%s", self, name);
+            if (access(b.p, R_OK) == 0) return b.p;
             free(b.p);
         }
     }
-    return strdup("raicho");
+    return fallback_path ? strdup(name) : NULL;
 }
 
 static void usage(FILE *f) {
     fprintf(f,
         "carm %s - Ruby AOT compiler (Raicho backend)\n"
         "usage:\n"
-        "  carm build [-o OUT] FILE.rb    compile to a single executable (default OUT: FILE without .rb)\n"
-        "  carm run FILE.rb               build to a temporary file and run it\n"
-        "  carm ir FILE.rb                print the generated Raicho IR\n"
-        "  carm --version\n", CARM_VERSION);
+        "  carm build [-o OUT] [--linker NAME] FILE.rb   compile to a single executable\n"
+        "  carm run [--linker NAME] FILE.rb              build to a temporary file and run it\n"
+        "  carm ir FILE.rb                               print the generated Raicho IR\n"
+        "  carm linkers                                  list linker backends\n"
+        "  carm --version\n"
+        "environment: CARM_LINKER, CARM_RAICHO, CARM_RUNTIME, CC\n", CARM_VERSION);
 }
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) { printf("carm %s\n", CARM_VERSION); return 0; }
-    if (argc < 3) { usage(stderr); return 2; }
+    if (argc < 2) { usage(stderr); return 2; }
     const char *cmd = argv[1];
+
+    char *raicho = find_tool("CARM_RAICHO", "raicho", 1);
+    char *rt_lib = find_tool("CARM_RUNTIME", "libcarmrt.a", 0);
+    const char *linker = getenv("CARM_LINKER");
+    if (linker && !*linker) linker = NULL;
+    link_ctx ctx = { 0 };
+    ctx.raicho = raicho;
+    ctx.rt_lib = rt_lib;
+
+    if (strcmp(cmd, "linkers") == 0) {
+        const link_backend *def = link_auto(&ctx);
+        for (size_t i = 0; link_at(i); i++) {
+            const link_backend *b = link_at(i);
+            const char *why = b->check(&ctx);
+            printf("%-8s %s%s%s\n", b->name, why ? "unavailable" : "available", why ? ": " : "", why ? why : "");
+            printf("         %s%s\n", b->help, (def == b) ? "  [default]" : "");
+        }
+        return 0;
+    }
+
     const char *out = NULL, *input = NULL;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
+        else if (strcmp(argv[i], "--linker") == 0 && i + 1 < argc) linker = argv[++i];
+        else if (strcmp(argv[i], "-v") == 0) ctx.verbose = 1;
         else if (!input) input = argv[i];
         else { usage(stderr); return 2; }
     }
@@ -92,12 +104,22 @@ int main(int argc, char **argv) {
     if (!ir) return 1;
     if (strcmp(cmd, "ir") == 0) { fputs(ir, stdout); free(ir); return 0; }
 
-    char tmpl[4096], exe[4096];
+    const link_backend *be;
+    if (linker) {
+        be = link_find(linker);
+        if (!be) { fprintf(stderr, "carm: unknown linker '%s' (see `carm linkers`)\n", linker); return 2; }
+        const char *why = be->check(&ctx);
+        if (why) { fprintf(stderr, "carm: linker '%s' is not available: %s\n", linker, why); return 1; }
+    } else {
+        be = link_auto(&ctx);
+        if (!be) { fprintf(stderr, "carm: no usable linker (see `carm linkers`)\n"); return 1; }
+    }
+
+    char tmpl[4096], exe[4096], irpath[4200];
     const char *tmpdir = getenv("TMPDIR");
     snprintf(tmpl, sizeof tmpl, "%s/carm-XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
     char *dir = mkdtemp(tmpl);
     if (!dir) { perror("carm: mkdtemp"); return 1; }
-    char irpath[4200];
     snprintf(irpath, sizeof irpath, "%s/main.rcht", dir);
     FILE *f = fopen(irpath, "wb");
     if (!f) { perror("carm: write IR"); return 1; }
@@ -113,18 +135,19 @@ int main(int argc, char **argv) {
         if (l > 3 && strcmp(exe + l - 3, ".rb") == 0) exe[l - 3] = 0; else strncat(exe, ".out", sizeof exe - l - 1);
     }
 
-    char *raicho = find_raicho();
-    char *build_argv[] = { raicho, "exe", irpath, "-o", exe, NULL };
-    int rc = run_cmd(build_argv);
-    int ret = rc == 0 ? 0 : 1;
-    if (rc != 0) fprintf(stderr, "carm: backend failed (raicho exit status %d)\n", rc);
+    ctx.ir_path = irpath;
+    ctx.out = exe;
+    ctx.tmpdir = dir;
+    if (ctx.verbose) fprintf(stderr, "carm: linker %s\n", be->name);
+    int ret = be->run(&ctx);
     if (ret == 0 && strcmp(cmd, "run") == 0) {
         char *run_argv[] = { exe, NULL };
-        ret = run_cmd(run_argv);
+        ret = proc_run(run_argv, 0);
     }
     unlink(irpath);
     if (strcmp(cmd, "run") == 0) unlink(exe);
     rmdir(dir);
     free(raicho);
+    free(rt_lib);
     return ret;
 }
