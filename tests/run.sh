@@ -20,6 +20,18 @@ for src in tests/cases/*.rb; do
   if cmp -s "$T/$name.out" "tests/cases/$name.expected"; then pass=$((pass+1)); else echo "FAIL $name: output differs"; diff "tests/cases/$name.expected" "$T/$name.out" | head; fail=$((fail+1)); fi
 done
 
+# programs that use the runtime library (need a linker other than `builtin`); also run with a stressed GC
+if [ "${CARM_LINKER:-}" != "builtin" ]; then
+  for src in tests/rt/*.rb; do
+    name=$(basename "$src" .rb)
+    if ! "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then echo "FAIL rt/$name: build"; cat "$T/$name.err"; fail=$((fail+1)); continue; fi
+    for stress in 0 1; do
+      CARM_GC_STRESS=$stress "$T/$name" > "$T/$name.out" 2>"$T/$name.rt"
+      if cmp -s "$T/$name.out" "tests/rt/$name.expected"; then pass=$((pass+1)); else echo "FAIL rt/$name (gc stress=$stress)"; diff "tests/rt/$name.expected" "$T/$name.out" | head -5; head -3 "$T/$name.rt"; fail=$((fail+1)); fi
+    done
+  done
+fi
+
 for src in tests/errors/*.rb; do
   name=$(basename "$src" .rb)
   if "$CARM" build "$src" -o "$T/$name" 2>"$T/$name.err"; then
