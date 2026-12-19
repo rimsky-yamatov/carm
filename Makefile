@@ -10,7 +10,7 @@ CARM_OBJS  := $(CARM_SRCS:src/%.c=$(BUILD)/obj/carm/%.o)
 PRISM_CFLAGS := -std=c99 -O2 -fvisibility=hidden -w -Ithird_party/prism/include
 CARM_CFLAGS  := -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -Ithird_party/prism/include
 
-RT_SRCS := runtime/src/platform_posix.c
+RT_SRCS := runtime/src/platform_posix.c runtime/src/gc.c runtime/src/object.c
 RT_OBJS := $(RT_SRCS:runtime/src/%.c=$(BUILD)/obj/rt/%.o)
 
 all: $(BUILD)/carm $(BUILD)/raicho $(BUILD)/rcc $(BUILD)/libcarmrt.a
@@ -47,9 +47,10 @@ $(BUILD)/rcc: vendor/rcc/Makefile
 vendor/rcc/Makefile:
 	git submodule update --init --recursive vendor/rcc
 
-$(BUILD)/obj/rt/%.o: runtime/src/%.c $(BUILD)/rcc runtime/include/carm_rt.h
+$(BUILD)/obj/rt/%.o: runtime/src/%.c $(BUILD)/rcc $(BUILD)/carm $(wildcard runtime/include/*.h)
 	@mkdir -p $(dir $@)
 	$(BUILD)/rcc -c -O2 -Iruntime/include $< -o $@
+	$(BUILD)/carm --fix-und $@
 
 $(BUILD)/libcarmrt.a: $(RT_OBJS)
 	rm -f $@

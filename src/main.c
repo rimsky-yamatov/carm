@@ -12,6 +12,7 @@
 
 #include "buf.h"
 #include "gen.h"
+#include "elffix.h"
 #include "link.h"
 
 /* ---------- driver ---------- */
@@ -65,6 +66,7 @@ static void usage(FILE *f) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) { printf("carm %s\n", CARM_VERSION); return 0; }
     if (argc < 2) { usage(stderr); return 2; }
+    if (argc == 3 && strcmp(argv[1], "--fix-und") == 0) return elf_fix_und(argv[2]) == 0 ? 0 : 1; /* used by the Makefile */
     const char *cmd = argv[1];
 
     char *raicho = find_tool("CARM_RAICHO", "raicho", 1);
@@ -99,7 +101,9 @@ int main(int argc, char **argv) {
     size_t len;
     uint8_t *source = read_file(input, &len);
     if (!source) return 1;
-    char *ir = carm_compile(input, source, len);
+    int needs_rt = 0;
+    char *ir = carm_compile(input, source, len, &needs_rt);
+    ctx.needs_runtime = needs_rt;
     free(source);
     if (!ir) return 1;
     if (strcmp(cmd, "ir") == 0) { fputs(ir, stdout); free(ir); return 0; }
@@ -110,6 +114,10 @@ int main(int argc, char **argv) {
         if (!be) { fprintf(stderr, "carm: unknown linker '%s' (see `carm linkers`)\n", linker); return 2; }
         const char *why = be->check(&ctx);
         if (why) { fprintf(stderr, "carm: linker '%s' is not available: %s\n", linker, why); return 1; }
+        if (needs_rt && strcmp(be->name, "builtin") == 0) {
+            fprintf(stderr, "carm: this program needs the runtime library; use --linker cc\n");
+            return 1;
+        }
     } else {
         be = link_auto(&ctx);
         if (!be) { fprintf(stderr, "carm: no usable linker (see `carm linkers`)\n"); return 1; }
