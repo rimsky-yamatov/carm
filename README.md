@@ -10,16 +10,19 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 
 ## Status
 
-**Milestone 1a: a statically typed subset.** Supported today:
+**Milestone 1b (in progress).** Supported today:
 
 - Integer (64-bit) literals and arithmetic with Ruby semantics (`/` floors, `%` takes the sign of the divisor), comparisons, `true` / `false` / `nil`, `&&` `||` `!` `and` `or`
-- local variables and `+=` style assignment
+- local variables and `+=` style assignment; a variable that holds different types becomes a dynamic value
 - `if` / `elsif` / `else` / `unless` (also as modifiers and as expressions), ternary, `while` / `until`, `break` / `next`
-- methods with required Integer parameters, `return`, recursion, `puts` / `print` of Integers and string literals
+- methods with required parameters (compiled once per tuple of argument types), `return`, recursion
+- Strings (literals, `#{}` interpolation, `+`, `*`, `<<`, `==`, `<`, `length`, `[]`) and Arrays (literals, `[]`, `[]=`, `<<`, `length`, `first`, `last`, nested), `puts` / `print` / `p`
+- a garbage collector (non-moving mark & sweep, conservative stack scan) in the C runtime
 
-Everything else is rejected with a located error rather than miscompiled. Known gaps: Integer
-overflow aborts the program (no bignum yet), and there are no strings, arrays, blocks or classes
-yet. Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
+Programs that only use Integers and literal strings need no runtime and link with Raicho alone; the rest link
+the runtime library (see "Linker backends"). Everything unsupported is rejected with a located error rather than
+miscompiled. Known gaps: Integer overflow aborts (no bignum), no blocks / hashes / classes / floats yet.
+Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build
 
