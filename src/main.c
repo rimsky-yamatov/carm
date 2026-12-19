@@ -12,7 +12,6 @@
 
 #include "buf.h"
 #include "gen.h"
-#include "elffix.h"
 #include "link.h"
 
 /* ---------- driver ---------- */
@@ -66,7 +65,6 @@ static void usage(FILE *f) {
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) { printf("carm %s\n", CARM_VERSION); return 0; }
     if (argc < 2) { usage(stderr); return 2; }
-    if (argc == 3 && strcmp(argv[1], "--fix-und") == 0) return elf_fix_und(argv[2]) == 0 ? 0 : 1; /* used by the Makefile */
     const char *cmd = argv[1];
 
     char *raicho = find_tool("CARM_RAICHO", "raicho", 1);

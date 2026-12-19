@@ -70,11 +70,13 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 - **変数**: 型が変わる変数は Any に広げ、その関数をコンパイルし直す。
 - **プログラムの分類**: ランタイムを使わないプログラムは Raicho 内蔵リンカだけで作る。使うものは `cc` リンカ(libcarmrt.a)に切り替わる。
 
-### Raicho 側で見つかった問題(回避済み)
-Raicho / rcc が出す ELF オブジェクトは、未定義の関数シンボルを `STT_FUNC` にする。GNU ld は glibc の IFUNC
-(`memcpy` など)をこの型の参照から静的リンクすると、IPLT を使わず解決関数を直接呼んでしまい、実行時に落ちる。
-gcc / clang と同じ `STT_NOTYPE` にすると正しく動く。carm は `src/elffix.c` でオブジェクトを書き換えて回避している
-(ランタイムはビルド時に `carm --fix-und`、生成コードはリンク直前)。Raicho の ELF ライタが直れば不要になる。
+### Raicho / rcc 側で見つかった問題
+- **未定義シンボルの型**(Raicho で修正済み、`83747a1` 以降): ELF オブジェクトが未定義の関数シンボルを `STT_FUNC` で書くと、
+  GNU ld が glibc の IFUNC(`memcpy` など)を静的リンクで誤って解決し、実行時に落ちていた。carm で報告し、Raicho 側で `STT_NOTYPE` になった。
+- **rcc を clang でビルドすると `&&` の値式で IR が壊れる**(未修正): rcc を clang でビルドすると、`x = a && b;` や
+  `return a == b && f();` のように `&&` の結果を値として使う式で `generated IR does not verify` になる(gcc でビルドした rcc は正常)。
+  macOS など clang が既定の環境にも影響する。ランタイム(`runtime/src`)は当面、`&&` の値式を `if` の入れ子で書いて避けている。
+  再現コードは `docs/rcc-clang-repro.c`。
 
 ## 既知の制約(M1b-1)
 - Integer は 64bit(動的な値の中では 63bit)。オーバーフローは Bignum にならずエラー終了する。

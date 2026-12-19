@@ -47,10 +47,9 @@ $(BUILD)/rcc: vendor/rcc/Makefile
 vendor/rcc/Makefile:
 	git submodule update --init --recursive vendor/rcc
 
-$(BUILD)/obj/rt/%.o: runtime/src/%.c $(BUILD)/rcc $(BUILD)/carm $(wildcard runtime/include/*.h)
+$(BUILD)/obj/rt/%.o: runtime/src/%.c $(BUILD)/rcc $(wildcard runtime/include/*.h)
 	@mkdir -p $(dir $@)
 	$(BUILD)/rcc -c -O2 -Iruntime/include $< -o $@
-	$(BUILD)/carm --fix-und $@
 
 $(BUILD)/libcarmrt.a: $(RT_OBJS)
 	rm -f $@

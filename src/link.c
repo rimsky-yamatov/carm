@@ -16,7 +16,6 @@
 #include <unistd.h>
 
 #include "buf.h"
-#include "elffix.h"
 #include "link.h"
 
 extern char **environ;
@@ -96,7 +95,6 @@ static int cc_run(const link_ctx *ctx) {
         free(obj.p);
         return 1;
     }
-    elf_fix_und(obj.p); /* see elffix.c */
     const char *cc = find_cc();
     /* prefer a fully static executable; fall back to dynamic linking when no static libc is installed */
     char *a2[] = { (char *)cc, "-static", obj.p, (char *)ctx->rt_lib, "-o", (char *)ctx->out, NULL };
