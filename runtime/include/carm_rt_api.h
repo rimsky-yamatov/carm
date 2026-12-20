@@ -36,4 +36,45 @@ VALUE carm_rt_p(VALUE v);
 VALUE carm_rt_to_s(VALUE v);
 VALUE carm_rt_inspect(VALUE v);
 
+
+/* symbols */
+VALUE carm_rt_sym(const char *p, int64_t len);
+const char *carm_sym_name(VALUE sym, int64_t *len);
+
+/* hashes */
+VALUE carm_rt_hash_new(void);
+VALUE carm_rt_hash_new_default(VALUE def);
+VALUE carm_rt_hash_set(VALUE h, VALUE k, VALUE v);
+VALUE carm_rt_hash_get(VALUE h, VALUE k);
+VALUE carm_rt_hash_key_at(VALUE h, int64_t i);
+VALUE carm_rt_hash_value_at(VALUE h, int64_t i);
+VALUE carm_rt_hash_pair_at(VALUE h, int64_t i);
+VALUE carm_rt_hash_delete(VALUE h, VALUE k);
+VALUE carm_rt_hash_has_key(VALUE h, VALUE k);
+VALUE carm_rt_keys(VALUE h);
+VALUE carm_rt_values(VALUE h);
+int carm_val_eq(VALUE a, VALUE b);
+int carm_val_cmp(VALUE a, VALUE b);
+uint64_t carm_val_hash(VALUE v);
+void carm_inspect_into(VALUE out, VALUE v);
+
+/* generic iteration (arrays and hashes) */
+int64_t carm_rt_iter_len(VALUE r);
+VALUE carm_rt_iter_at(VALUE r, int64_t i);
+VALUE carm_rt_splat(VALUE e, int64_t idx);
+VALUE carm_rt_new_like(VALUE r);
+VALUE carm_rt_collect(VALUE res, VALUE e);
+
+/* dynamic method calls on builtin types */
+VALUE carm_rt_send0(VALUE recv, VALUE name);
+VALUE carm_rt_send1(VALUE recv, VALUE name, VALUE a);
+VALUE carm_rt_send2(VALUE recv, VALUE name, VALUE a, VALUE b);
+VALUE carm_rt_is_a(VALUE v, int64_t cls);
+VALUE carm_rt_array_new_n(VALUE n, VALUE fill);
+VALUE carm_rt_pow(VALUE a, VALUE b);
+VALUE carm_rt_range_a(VALUE lo, VALUE hi, int64_t exclusive);
+VALUE carm_rt_sort_by(VALUE elems, VALUE keys);
+VALUE carm_rt_minmax_by(VALUE elems, VALUE keys, int64_t want_max);
+VALUE carm_rt_group_by(VALUE elems, VALUE keys);
+
 #endif

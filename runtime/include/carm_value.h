@@ -6,6 +6,7 @@
  *   0x00        false
  *   0x08        nil
  *   0x10        true
+ *   id<<8|0x0c  Symbol (interned; the id indexes the symbol table)
  *   >= 0x1000   pointer to a heap object (8-byte aligned), starting with a carm_hdr
  *
  * Generated code and the runtime exchange VALUEs as plain i64.
@@ -13,6 +14,7 @@
 #ifndef CARM_VALUE_H
 #define CARM_VALUE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef int64_t VALUE;
@@ -22,6 +24,9 @@ typedef int64_t VALUE;
 #define V_TRUE ((VALUE)0x10)
 
 #define V_IS_FIX(v) (((v) & 1) != 0)
+#define V_IS_SYM(v) (((v) & 0xff) == 0x0c)
+#define V_SYM_ID(v) ((int64_t)((uint64_t)(v) >> 8))
+#define V_MKSYM(id) ((VALUE)(((uint64_t)(id) << 8) | 0x0c))
 #define V_IS_HEAP(v) ((((v) & 7) == 0) && (uint64_t)(v) >= 0x1000)
 #define V_FIX(i) ((VALUE)((uint64_t)(i) << 1 | 1))
 #define V_UNFIX(v) ((int64_t)(v) >> 1)
@@ -31,7 +36,7 @@ typedef int64_t VALUE;
 #define FIX_MAX ((int64_t)0x3fffffffffffffffLL)
 #define FIX_MIN (-FIX_MAX - 1)
 
-enum { T_STRING = 1, T_ARRAY = 2 };
+enum { T_STRING = 1, T_ARRAY = 2, T_HASH = 3 };
 
 typedef struct carm_hdr {
     uint8_t type;
@@ -50,8 +55,27 @@ typedef struct {
     VALUE *p;
 } carm_arr;
 
+typedef struct {
+    VALUE key, val;
+    uint64_t hash;
+} carm_ent;
+
+/* insertion-ordered hash table: entries in order, plus an open-addressing index into them */
+typedef struct {
+    carm_hdr h;
+    int64_t len, cap;
+    carm_ent *ents;
+    int64_t *idx;
+    int64_t icap;
+    VALUE def; /* default value for missing keys */
+} carm_hash;
+
 #define V_PTR(v) ((carm_hdr *)(uintptr_t)(v))
 #define V_TYPE(v) (V_IS_HEAP(v) ? V_PTR(v)->type : 0)
+
+static inline carm_str *carm_str_of(VALUE v) { return (V_TYPE(v) == T_STRING) ? (carm_str *)V_PTR(v) : NULL; }
+static inline carm_arr *carm_arr_of(VALUE v) { return (V_TYPE(v) == T_ARRAY) ? (carm_arr *)V_PTR(v) : NULL; }
+static inline carm_hash *carm_hash_of(VALUE v) { return (V_TYPE(v) == T_HASH) ? (carm_hash *)V_PTR(v) : NULL; }
 
 /* gc.c */
 void carm_rt_init(void *stack_base);

@@ -20,9 +20,7 @@ int64_t carm_rt_unbox(VALUE v) {
 
 /* ---- strings ---- */
 
-static carm_str *str_of(VALUE v) {
-    return (V_TYPE(v) == T_STRING) ? (carm_str *)V_PTR(v) : NULL;
-}
+#define str_of carm_str_of
 
 static void str_reserve(carm_str *s, int64_t extra) {
     if (s->len + extra + 1 <= s->cap) return;
@@ -78,9 +76,7 @@ static int64_t utf8_offset(const carm_str *s, int64_t ci) {
 
 /* ---- arrays ---- */
 
-static carm_arr *arr_of(VALUE v) {
-    return (V_TYPE(v) == T_ARRAY) ? (carm_arr *)V_PTR(v) : NULL;
-}
+#define arr_of carm_arr_of
 
 VALUE carm_rt_arr_new(int64_t cap) {
     carm_arr *a = carm_alloc_obj(T_ARRAY, sizeof *a);
@@ -109,12 +105,15 @@ int64_t carm_rt_len(VALUE v) {
     if (s) return utf8_len(s);
     carm_arr *a = arr_of(v);
     if (a) return a->len;
+    carm_hash *h = carm_hash_of(v);
+    if (h) return h->len;
     carm_die("NoMethodError: undefined method 'length'");
 }
 
 VALUE carm_rt_empty_p(VALUE v) { return V_BOOL(carm_rt_len(v) == 0); }
 
 VALUE carm_rt_index(VALUE r, VALUE iv) {
+    if (carm_hash_of(r)) return carm_rt_hash_get(r, iv);
     int64_t i = carm_rt_unbox(iv);
     carm_arr *a = arr_of(r);
     if (a) {
@@ -135,6 +134,7 @@ VALUE carm_rt_index(VALUE r, VALUE iv) {
 }
 
 VALUE carm_rt_index_set(VALUE r, VALUE iv, VALUE v) {
+    if (carm_hash_of(r)) return carm_rt_hash_set(r, iv, v);
     carm_arr *a = arr_of(r);
     if (!a) carm_die("NoMethodError: undefined method '[]='");
     int64_t i = carm_rt_unbox(iv);
@@ -158,7 +158,7 @@ VALUE carm_rt_push(VALUE r, VALUE v) {
 
 /* ---- equality, ordering, arithmetic ---- */
 
-static int val_eq(VALUE a, VALUE b) {
+int carm_val_eq(VALUE a, VALUE b) {
     if (a == b) return 1;
     carm_str *x = str_of(a), *y = str_of(b);
     if (x != NULL) {
@@ -172,17 +172,27 @@ static int val_eq(VALUE a, VALUE b) {
         if (q == NULL) return 0;
         if (p->len != q->len) return 0;
         for (int64_t i = 0; i < p->len; i++) {
-            if (!val_eq(p->p[i], q->p[i])) return 0;
+            if (!carm_val_eq(p->p[i], q->p[i])) return 0;
+        }
+        return 1;
+    }
+    carm_hash *ha = carm_hash_of(a), *hb = carm_hash_of(b);
+    if (ha != NULL) {
+        if (hb == NULL) return 0;
+        if (ha->len != hb->len) return 0;
+        for (int64_t i = 0; i < ha->len; i++) {
+            if (!carm_rt_hash_has_key(b, ha->ents[i].key)) return 0;
+            if (!carm_val_eq(ha->ents[i].val, carm_rt_hash_get(b, ha->ents[i].key))) return 0;
         }
         return 1;
     }
     return 0;
 }
 
-VALUE carm_rt_eq(VALUE a, VALUE b) { return V_BOOL(val_eq(a, b)); }
-VALUE carm_rt_ne(VALUE a, VALUE b) { return V_BOOL(!val_eq(a, b)); }
+VALUE carm_rt_eq(VALUE a, VALUE b) { return V_BOOL(carm_val_eq(a, b)); }
+VALUE carm_rt_ne(VALUE a, VALUE b) { return V_BOOL(!carm_val_eq(a, b)); }
 
-static int val_cmp(VALUE a, VALUE b) {
+int carm_val_cmp(VALUE a, VALUE b) {
     if (V_IS_FIX(a)) {
         if (V_IS_FIX(b)) {
             int64_t i = V_UNFIX(a), j = V_UNFIX(b);
@@ -203,13 +213,39 @@ static int val_cmp(VALUE a, VALUE b) {
             return 0;
         }
     }
+    carm_arr *pa = arr_of(a), *pb = arr_of(b);
+    if (pa != NULL) {
+        if (pb != NULL) {
+            int64_t n = pa->len < pb->len ? pa->len : pb->len;
+            for (int64_t i = 0; i < n; i++) {
+                int c = carm_val_cmp(pa->p[i], pb->p[i]);
+                if (c != 0) return c;
+            }
+            if (pa->len < pb->len) return -1;
+            if (pa->len > pb->len) return 1;
+            return 0;
+        }
+    }
+    if (V_IS_SYM(a)) {
+        if (V_IS_SYM(b)) {
+            int64_t la, lb;
+            const char *na = carm_sym_name(a, &la), *nb = carm_sym_name(b, &lb);
+            int64_t n = la < lb ? la : lb;
+            int c = memcmp(na, nb, (size_t)n);
+            if (c < 0) return -1;
+            if (c > 0) return 1;
+            if (la < lb) return -1;
+            if (la > lb) return 1;
+            return 0;
+        }
+    }
     carm_die("ArgumentError: comparison failed");
 }
 
-VALUE carm_rt_lt(VALUE a, VALUE b) { return V_BOOL(val_cmp(a, b) < 0); }
-VALUE carm_rt_le(VALUE a, VALUE b) { return V_BOOL(val_cmp(a, b) <= 0); }
-VALUE carm_rt_gt(VALUE a, VALUE b) { return V_BOOL(val_cmp(a, b) > 0); }
-VALUE carm_rt_ge(VALUE a, VALUE b) { return V_BOOL(val_cmp(a, b) >= 0); }
+VALUE carm_rt_lt(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) < 0); }
+VALUE carm_rt_le(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) <= 0); }
+VALUE carm_rt_gt(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) > 0); }
+VALUE carm_rt_ge(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) >= 0); }
 
 static int64_t need_int(VALUE v) {
     if (!V_IS_FIX(v)) carm_die("TypeError: Integer expected");
@@ -233,7 +269,39 @@ VALUE carm_rt_add(VALUE a, VALUE b) {
     carm_die("TypeError: operands of + do not match");
 }
 
-VALUE carm_rt_sub(VALUE a, VALUE b) { return carm_rt_box(need_int(a) - need_int(b)); }
+VALUE carm_rt_sub(VALUE a, VALUE b) {
+    carm_arr *p = arr_of(a), *q = arr_of(b);
+    if (p != NULL) {
+        if (q != NULL) {
+            VALUE r = carm_rt_arr_new(p->len);
+            for (int64_t i = 0; i < p->len; i++) {
+                int found = 0;
+                for (int64_t j = 0; j < q->len; j++) {
+                    if (carm_val_eq(p->p[i], q->p[j])) { found = 1; break; }
+                }
+                if (!found) carm_rt_arr_push(r, p->p[i]);
+            }
+            return r;
+        }
+    }
+    return carm_rt_box(need_int(a) - need_int(b));
+}
+
+VALUE carm_rt_pow(VALUE a, VALUE b) {
+    int64_t base = need_int(a), e = need_int(b);
+    if (e < 0) carm_die("carm: negative exponent needs Rational (not implemented yet)");
+    int64_t r = 1;
+    while (e > 0) {
+        if (e & 1) {
+            if (__builtin_mul_overflow(r, base, &r)) carm_die("carm: Integer overflow (arbitrary-precision Integer is not implemented yet)");
+        }
+        e >>= 1;
+        if (e > 0) {
+            if (__builtin_mul_overflow(base, base, &base)) carm_die("carm: Integer overflow (arbitrary-precision Integer is not implemented yet)");
+        }
+    }
+    return carm_rt_box(r);
+}
 
 VALUE carm_rt_mul(VALUE a, VALUE b) {
     carm_str *x = str_of(a);
@@ -272,13 +340,47 @@ VALUE carm_rt_to_s(VALUE v) {
     if (str_of(v)) return v;
     char buf[64];
     if (V_IS_FIX(v)) { int n = snprintf(buf, sizeof buf, "%lld", (long long)V_UNFIX(v)); return carm_rt_str_new(buf, n); }
+    if (V_IS_SYM(v)) {
+        int64_t n;
+        const char *name = carm_sym_name(v, &n);
+        return carm_rt_str_new(name, n);
+    }
     if (v == V_NIL) return carm_rt_str_new("", 0);
     if (v == V_TRUE) return carm_rt_str_new("true", 4);
     if (v == V_FALSE) return carm_rt_str_new("false", 5);
     return carm_rt_inspect(v);
 }
 
-static void inspect_into(VALUE out, VALUE v) {
+/* a symbol name that prints without quotes: identifier, optionally ending in ? ! or = */
+static int is_alpha_(char c) {
+    if (c >= 'a') { if (c <= 'z') return 1; }
+    if (c >= 'A') { if (c <= 'Z') return 1; }
+    if (c == '_') return 1;
+    return 0;
+}
+
+static int is_digit_(char c) {
+    if (c >= '0') { if (c <= '9') return 1; }
+    return 0;
+}
+
+static int sym_simple(const char *p, int64_t n) {
+    if (n == 0) return 0;
+    if (!is_alpha_(p[0])) return 0;
+    for (int64_t i = 1; i < n; i++) {
+        char c = p[i];
+        if (is_alpha_(c)) continue;
+        if (is_digit_(c)) continue;
+        if (i == n - 1) {
+            if (c == '?') continue;
+            if (c == '!') continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+void carm_inspect_into(VALUE out, VALUE v) {
     char buf[64];
     carm_str *s = str_of(v);
     if (s) {
@@ -301,9 +403,48 @@ static void inspect_into(VALUE out, VALUE v) {
         carm_rt_str_cat_bytes(out, "[", 1);
         for (int64_t i = 0; i < a->len; i++) {
             if (i) carm_rt_str_cat_bytes(out, ", ", 2);
-            inspect_into(out, a->p[i]);
+            carm_inspect_into(out, a->p[i]);
         }
         carm_rt_str_cat_bytes(out, "]", 1);
+        return;
+    }
+    carm_hash *hh = carm_hash_of(v);
+    if (hh) {
+        if (hh->len == 0) { carm_rt_str_cat_bytes(out, "{}", 2); return; }
+        carm_rt_str_cat_bytes(out, "{", 1);
+        for (int64_t i = 0; i < hh->len; i++) {
+            if (i) carm_rt_str_cat_bytes(out, ", ", 2);
+            VALUE k = hh->ents[i].key;
+            if (V_IS_SYM(k)) {
+                int64_t n;
+                const char *name = carm_sym_name(k, &n);
+                if (sym_simple(name, n)) {
+                    carm_rt_str_cat_bytes(out, name, n);
+                } else {
+                    VALUE q = carm_rt_str_new(name, n);
+                    carm_inspect_into(out, q);
+                }
+                carm_rt_str_cat_bytes(out, ": ", 2);
+            } else {
+                carm_inspect_into(out, k);
+                carm_rt_str_cat_bytes(out, " => ", 4);
+            }
+            carm_inspect_into(out, hh->ents[i].val);
+        }
+        carm_rt_str_cat_bytes(out, "}", 1);
+        return;
+    }
+    if (V_IS_SYM(v)) {
+        int64_t n;
+        const char *name = carm_sym_name(v, &n);
+        if (sym_simple(name, n)) {
+            carm_rt_str_cat_bytes(out, ":", 1);
+            carm_rt_str_cat_bytes(out, name, n);
+        } else {
+            carm_rt_str_cat_bytes(out, ":", 1);
+            VALUE q = carm_rt_str_new(name, n);
+            carm_inspect_into(out, q);
+        }
         return;
     }
     if (v == V_NIL) { carm_rt_str_cat_bytes(out, "nil", 3); return; }
@@ -314,7 +455,7 @@ static void inspect_into(VALUE out, VALUE v) {
 
 VALUE carm_rt_inspect(VALUE v) {
     VALUE out = carm_rt_str_new("", 0);
-    inspect_into(out, v);
+    carm_inspect_into(out, v);
     return out;
 }
 

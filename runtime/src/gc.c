@@ -51,6 +51,13 @@ static void drain(void) {
         if (h->type == T_ARRAY) {
             carm_arr *a = (carm_arr *)h;
             for (int64_t i = 0; i < a->len; i++) mark_value(a->p[i]);
+        } else if (h->type == T_HASH) {
+            carm_hash *t = (carm_hash *)h;
+            for (int64_t i = 0; i < t->len; i++) {
+                mark_value(t->ents[i].key);
+                mark_value(t->ents[i].val);
+            }
+            mark_value(t->def);
         }
     }
 }
@@ -58,6 +65,10 @@ static void drain(void) {
 static void free_obj(carm_hdr *h) {
     if (h->type == T_STRING) free(((carm_str *)h)->p);
     else if (h->type == T_ARRAY) free(((carm_arr *)h)->p);
+    else if (h->type == T_HASH) {
+        free(((carm_hash *)h)->ents);
+        free(((carm_hash *)h)->idx);
+    }
     free(h);
 }
 
