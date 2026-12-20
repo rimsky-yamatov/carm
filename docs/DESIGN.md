@@ -55,7 +55,9 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 | 1a | 型付きの部分集合(Integer/真偽値、ローカル変数、if/while、メソッド定義) | 完了 |
 | 1b-1 | ランタイム: 値のタグ表現、GC、String / Array、動的な変数、メソッドの型別特殊化 | 完了 |
 | 1b-2 | ブロック(`each` / `map` / `times` / `inject` / `loop` など、`yield`) | 完了 |
-| 1b-3 | Hash、Float、Symbol、例外、クラス、`proc` / `lambda` | 未着手 |
+| 1b-3 | Symbol、Hash、組み込みメソッドの名前呼び出し、ブロックのイテレータの拡張 | 完了 |
+| 1b-4 | `case` / `when`、Float、例外(`raise` / `rescue`)、文字列の書式、`proc` / `lambda` | 未着手 |
+| 1b-5 | クラス / モジュール、インスタンス変数、`attr_*`、`Struct` | 未着手 |
 | 2 | 構文の全対応(ruby/spec で検証) | 未着手 |
 | 3 | gem の束ね | 未着手 |
 | 4 | eval、型推論による最適化 | 未着手 |
@@ -82,17 +84,28 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
   `map` / `select` / `reject` / `inject` のブロックの中の `break` / `next` は未対応。
 - **戻り値の型**: メソッドの戻り値の型が食い違うときは、すべて動的な値にしてコンパイルし直す(変数の型の広げ直しと同じ仕組み)。
 
+### Symbol と Hash(M1b-3)
+- **Symbol**: 即値(`id << 8 | 0x0c`)で、名前は実行時の表で intern する(`runtime/src/hash.c`)。
+- **Hash**: 挿入順を保つ(エントリ配列 + オープンアドレスの索引)。キーの等価は `==`(文字列は内容、配列は要素ごと)。`Hash.new(x)` の既定値に対応。
+  `inspect` は Ruby 3.4 以降の書式(`{name: "x", "k" => 1}`)で、テストの期待値はそれに合わせて手書きしている(`tests/rt/hash_inspect`)。
+- **名前による呼び出し**: `upcase` / `split` / `keys` など、コンパイル時に特別扱いしないメソッドは
+  `carm_rt_send0/1/2(レシーバ, :名前, 引数...)` で実行時に振り分ける(`runtime/src/methods.c`)。結果は動的な値になる。
+- **反復**: Hash と型の分からない値(`Any`)は `carm_rt_iter_len` / `carm_rt_iter_at` で反復し、要素が配列なら
+  ブロックの `|a, b|` に分解する(`carm_rt_splat`)。`select` / `reject` は元のコレクションの種類(配列か Hash)で結果を作る。
+- **早期終了**: `any?` / `all?` / `find` は結果を入れる隠し変数と出口への分岐で作り、ブロックが不要な要素を評価しない。
+
 ### Raicho / rcc 側で見つかった問題
 - **未定義シンボルの型**(Raicho で修正済み、`83747a1` 以降): ELF オブジェクトが未定義の関数シンボルを `STT_FUNC` で書くと、
   GNU ld が glibc の IFUNC(`memcpy` など)を静的リンクで誤って解決し、実行時に落ちていた。carm で報告し、Raicho 側で `STT_NOTYPE` になった。
 - **rcc を clang でビルドすると `&&` の値式で IR が壊れる**(未修正): rcc を clang でビルドすると、`x = a && b;` や
   `return a == b && f();` のように `&&` の結果を値として使う式で `generated IR does not verify` になる(gcc でビルドした rcc は正常)。
   macOS など clang が既定の環境にも影響する。ランタイム(`runtime/src`)は当面、`&&` の値式を `if` の入れ子で書いて避けている。
-  再現コードは `docs/rcc-clang-repro.c`。
+  再現コードは `docs/rcc-clang-repro.c`。実際にこれまで落ちた形は `return a || b || c;` / `int ok = a && b;` / `if (n && !(x && y))` / `!V_IS_HEAP(v)`(`&&` を含むマクロ)など。
+  ランタイムを書くときは、真偽値を値として返さず `if` の入れ子にする(CI の clang ジョブで確認される)。
 
 ## 既知の制約(M1b-1)
 - Integer は 64bit(動的な値の中では 63bit)。オーバーフローは Bignum にならずエラー終了する。
-- ハッシュ・Float・Symbol・例外・クラス・`proc` / `lambda` / `&block` は未対応。
+- Float・例外・クラス・`case` / `when`・`proc` / `lambda` / `&block` は未対応。
 - `if` の両方の枝の型が食い違う式(値として使う場合)は未対応。
 - 条件分岐の中でしか代入されていない変数を外で読むと(Ruby では nil になる)コンパイルエラーにする。
 - 出力は Linux x86-64 の静的 ELF。
