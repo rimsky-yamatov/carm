@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CARM_VERSION "0.0.3"
+#define CARM_VERSION "0.0.4"
 
 /* Compiles Ruby source to Raicho IR text. Returns a malloc'd string, or NULL after
  * printing diagnostics to stderr. *needs_runtime is set when the program calls the runtime library. */

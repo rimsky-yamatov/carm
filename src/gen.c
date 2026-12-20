@@ -28,12 +28,28 @@ typedef struct {
 
 typedef struct { int kind; /* 0 value, 1 constant true, 2 constant false */ char name[48]; } cond_t;
 
-#define MAXV 256
+#define MAXV 1024
 #define MAXFN 256
 #define MAXLOOP 32
 
-typedef struct { char name[64]; ty_t ty; } var_t;
-typedef struct { char brk[24], nxt[24]; int brk_used; } loop_t;
+typedef struct { char name[64]; ty_t ty; int scope; } var_t;
+/* kind 1: the loop is an iterator whose block must produce a value (map/select/inject): break/next are not supported */
+typedef struct { char brk[24], nxt[24]; int brk_used, nxt_used, kind; } loop_t;
+
+#define MAXCHAIN 16
+#define MAXINL 4
+
+/* A user-defined method that takes a block is expanded at the call site (so the block can use the caller's
+ * variables). While its body is compiled, this describes the call. */
+typedef struct {
+    const pm_block_node_t *blk;
+    const pm_def_node_t *def;
+    int chain_n, chain[MAXCHAIN]; /* the caller's variable scopes; the block runs in them */
+    int parent;                   /* inline context active at the call (0 = none) */
+    char exit[24];
+    ty_t ret;
+    int ret_set;
+} inl_t;
 
 typedef struct {
     char name[64];
@@ -54,6 +70,7 @@ typedef struct fn {
     int state; /* 0 pending, 1 compiling, 2 done */
     ty_t ret;
     int ret_assumed;
+    int ret_widen; /* the results are dynamic values (the returned types differ) */
     int is_main;
     buf_t body;
     var_t vars[MAXV];
@@ -63,6 +80,10 @@ typedef struct fn {
     int nloops;
     char widen[16][64]; /* variables that must be dynamic values (their type changes) */
     int nwiden;
+    int chain[MAXCHAIN], nchain, nscope; /* visible variable scopes (innermost last) */
+    inl_t inl[MAXINL];
+    int ninl, cur_inl; /* cur_inl: 1 + index of the inline context whose method body is being compiled, 0 if none */
+    int loop_floor;    /* break/next may only target loops above this index */
 } fn_t;
 
 typedef struct {
@@ -75,6 +96,8 @@ typedef struct {
     int nfns;
     int needs_rt;
     int restart; /* the current function must be compiled again with wider variable types */
+    const pm_def_node_t *ret_any_defs[16]; /* inlined methods whose results are dynamic values */
+    int n_ret_any;
     fn_t *cur;
     buf_t funcs; /* finished function definitions */
     buf_t data;  /* string globals */
@@ -193,16 +216,32 @@ static void branch(gen_t *g, cond_t c, const char *lt, const char *lf) {
 
 /* ---------- locals ---------- */
 
+static int in_chain(const fn_t *f, int scope) {
+    for (int i = 0; i < f->nchain; i++) if (f->chain[i] == scope) return 1;
+    return 0;
+}
+
 static int var_find(fn_t *f, const char *name) {
-    for (int i = 0; i < f->nvars; i++)
-        if (strcmp(f->vars[i].name, name) == 0) return i;
+    for (int i = f->nvars - 1; i >= 0; i--)
+        if (in_chain(f, f->vars[i].scope) && strcmp(f->vars[i].name, name) == 0) return i;
     return -1;
+}
+
+/* resets the per-compilation state of a function (used when it is compiled again) */
+static void fn_reset(fn_t *f) {
+    f->nvars = f->dead = f->ntmp = f->nlbl = f->nloops = 0;
+    f->chain[0] = 0;
+    f->nchain = 1;
+    f->nscope = 0;
+    f->ninl = f->cur_inl = f->loop_floor = 0;
+    memset(f->defd, 0, sizeof f->defd);
 }
 
 static int var_add(fn_t *f, const char *name, ty_t ty) {
     if (f->nvars >= MAXV) return -1;
     snprintf(f->vars[f->nvars].name, sizeof f->vars[0].name, "%s", name);
     f->vars[f->nvars].ty = ty;
+    f->vars[f->nvars].scope = f->chain[f->nchain - 1];
     f->defd[f->nvars] = 0;
     return f->nvars++;
 }
@@ -256,6 +295,14 @@ static cond_t gen_condition(gen_t *g, const pm_node_t *pred) {
     cond_t c = { 0, "" };
     if (pred->type == PM_TRUE_NODE) { c.kind = 1; return c; }
     if (pred->type == PM_FALSE_NODE || pred->type == PM_NIL_NODE) { c.kind = 2; return c; }
+    if (pred->type == PM_CALL_NODE) {
+        /* block_given? is known at compile time: the dead branch is never compiled */
+        const pm_call_node_t *cn = (const pm_call_node_t *)pred;
+        if (!cn->receiver && !cn->arguments && cn->message_loc.length == 12 && memcmp(g->src + cn->message_loc.start, "block_given?", 12) == 0) {
+            c.kind = (g->cur->cur_inl > 0 && g->cur->inl[g->cur->cur_inl - 1].blk) ? 1 : 2;
+            return c;
+        }
+    }
     return to_cond(g, gen_expr(g, pred, 1));
 }
 
@@ -419,12 +466,35 @@ static val_t gen_logic(gen_t *g, const pm_node_t *left, const pm_node_t *right, 
     return mkval(TY_BOOL, "%%t%d", b);
 }
 
+/* a dynamic value for any value, nil included */
+static val_t box_val(gen_t *g, val_t v) {
+    if (v.ty == TY_ANY) return v;
+    char op[48];
+    to_any(g, v, op, sizeof op);
+    return mkval(TY_ANY, "%s", op);
+}
+
+static int def_ret_any(const gen_t *g, const pm_def_node_t *d) {
+    for (int i = 0; i < g->n_ret_any; i++) if (g->ret_any_defs[i] == d) return 1;
+    return 0;
+}
+
 static void unify_ret(gen_t *g, fn_t *f, const pm_node_t *at, ty_t ty) {
     if (f->ret == TY_UNKNOWN) {
-        if (f->ret_assumed && ty != TY_INT) { fail_at(g, at, "cannot infer the result type of this recursive method (only Integer results are supported)"); return; }
+        ty_t assumed = f->ret_widen ? TY_ANY : TY_INT;
+        if (f->ret_assumed && ty != assumed) {
+            if (f->ret_widen) { fail_at(g, at, "cannot infer the result type of this recursive method"); return; }
+            f->ret_widen = 1;
+            g->restart = 1;
+            g->failed = 1;
+            return;
+        }
         f->ret = ty;
     } else if (f->ret != ty) {
-        fail_at(g, at, "method returns values of different types (unsupported)");
+        if (f->ret_widen) { fail_at(g, at, "method returns values of different types (unsupported)"); return; }
+        f->ret_widen = 1; /* compile again with every result as a dynamic value */
+        g->restart = 1;
+        g->failed = 1;
     }
 }
 
@@ -446,6 +516,7 @@ static fn_t *instance_get(gen_t *g, deft_t *t, const ty_t *argty) {
     if (!f) { fprintf(stderr, "carm: out of memory\n"); exit(1); }
     snprintf(f->name, sizeof f->name, "%s", t->name);
     f->tmpl = t;
+    f->nchain = 1;
     f->def = t->def;
     f->nparams = t->nparams;
     size_t n = (size_t)snprintf(f->ir, sizeof f->ir, "%s__", t->ir);
@@ -490,7 +561,7 @@ static val_t gen_call_user(gen_t *g, const pm_call_node_t *c, const pm_node_t *n
     int tv = tmp(g);
     E(g, "  %%t%d = call @m_%s(%s)\n", tv, callee->ir, args.p ? args.p : "");
     free(args.p);
-    ty_t rt = callee->ret == TY_UNKNOWN ? TY_INT : callee->ret;
+    ty_t rt = callee->ret == TY_UNKNOWN ? (callee->ret_widen ? TY_ANY : TY_INT) : callee->ret;
     if (rt == TY_BOOL) {
         int b = tmp(g);
         E(g, "  %%t%d = ne.i64 %%t%d, 0\n", b, tv);
@@ -562,6 +633,471 @@ static val_t gen_print(gen_t *g, const pm_call_node_t *c, int newline) {
     return nil_val();
 }
 
+/* ---------- blocks ----------
+ * Blocks are expanded in place: an iterator such as each / map / times becomes a loop in the enclosing
+ * function and the block body runs inside it, so the block sees (and can change) the surrounding variables
+ * exactly like a closure would. A user method that yields is expanded at the call site the same way. */
+
+static val_t fail_msg(gen_t *g, const char *msg) {
+    if (!g->failed) fprintf(stderr, "%s: carm: %s\n", g->path, msg);
+    g->failed = 1;
+    return nil_val();
+}
+
+static void scope_enter(gen_t *g) {
+    fn_t *f = g->cur;
+    if (f->nchain >= MAXCHAIN) { fail_msg(g, "blocks nested too deeply (unsupported)"); return; }
+    f->chain[f->nchain++] = ++f->nscope;
+}
+
+static const pm_range_node_t *as_range(const pm_node_t *n) {
+    if (n->type == PM_RANGE_NODE) return (const pm_range_node_t *)n;
+    if (n->type == PM_PARENTHESES_NODE) {
+        const pm_node_t *b = ((const pm_parentheses_node_t *)n)->body;
+        if (b && b->type == PM_STATEMENTS_NODE) {
+            const pm_statements_node_t *st = (const pm_statements_node_t *)b;
+            if (st->body.size == 1) return as_range(st->body.nodes[0]);
+        }
+    }
+    return NULL;
+}
+
+/* new variable in the innermost scope (shadows an outer one of the same name) */
+static int bind_var(gen_t *g, const char *name, val_t v) {
+    fn_t *f = g->cur;
+    int widened = is_widened(f, name);
+    int slot = var_add(f, name, widened ? TY_ANY : v.ty);
+    if (slot < 0) { fail_msg(g, "too many local variables"); return -1; }
+    if (widened && v.ty != TY_ANY) {
+        char op[48];
+        to_any(g, v, op, sizeof op);
+        v = mkval(TY_ANY, "%s", op);
+    }
+    store_var(g, slot, v);
+    f->defd[slot] = 1;
+    return slot;
+}
+
+/* assignment to an existing variable whose type may have to be widened */
+static void assign_typed(gen_t *g, const pm_node_t *at, int slot, const char *name, val_t v) {
+    fn_t *f = g->cur;
+    ty_t vt = f->vars[slot].ty;
+    if (vt != v.ty) {
+        if (vt == TY_ANY) {
+            char op[48];
+            to_any(g, v, op, sizeof op);
+            v = mkval(TY_ANY, "%s", op);
+        } else if (f->nwiden < 16) {
+            snprintf(f->widen[f->nwiden++], sizeof f->widen[0], "%s", name);
+            g->restart = 1;
+            g->failed = 1;
+            return;
+        } else {
+            fail_at(g, at, "variable changes type (unsupported)");
+            return;
+        }
+    }
+    store_var(g, slot, v);
+    f->defd[slot] = 1;
+}
+
+static int blk_params(gen_t *g, const pm_block_node_t *blk, char names[][64], int max) {
+    if (!blk->parameters) return 0;
+    if (blk->parameters->type != PM_BLOCK_PARAMETERS_NODE) { unsupported(g, blk->parameters, "block parameters (numbered parameters / it)"); return -1; }
+    const pm_parameters_node_t *ps = ((const pm_block_parameters_node_t *)blk->parameters)->parameters;
+    if (!ps) return 0;
+    if (ps->optionals.size || ps->rest || ps->posts.size || ps->keywords.size || ps->keyword_rest || ps->block) { unsupported(g, (const pm_node_t *)ps, "block parameter kind (only plain parameters)"); return -1; }
+    if ((int)ps->requireds.size > max) { unsupported(g, (const pm_node_t *)ps, "too many block parameters"); return -1; }
+    for (uint32_t k = 0; k < ps->requireds.size; k++) {
+        const pm_node_t *p = ps->requireds.nodes[k];
+        if (p->type != PM_REQUIRED_PARAMETER_NODE) { unsupported(g, p, "destructuring block parameter"); return -1; }
+        text_of(g, p->location, names[k], 64);
+    }
+    return (int)ps->requireds.size;
+}
+
+/* Compiles a block body in a new scope with its parameters bound to args. */
+static val_t run_block(gen_t *g, const pm_block_node_t *blk, const val_t *args, int nargs, int want) {
+    fn_t *f = g->cur;
+    char names[4][64];
+    int np = blk_params(g, blk, names, 4);
+    if (np < 0 || g->failed) return nil_val();
+    if (np > nargs) return fail_at(g, (const pm_node_t *)blk, "the block takes more parameters than are given to it (unsupported)");
+    int chain_before = f->nchain;
+    scope_enter(g);
+    if (g->failed) return nil_val();
+    for (int i = 0; i < np && !g->failed; i++) bind_var(g, names[i], args[i]);
+    val_t v = nil_val();
+    if (!g->failed && blk->body) {
+        if (blk->body->type == PM_BEGIN_NODE) unsupported(g, blk->body, "begin/rescue in a block");
+        else v = gen_arm(g, blk->body, want);
+    }
+    f->nchain = chain_before;
+    return v;
+}
+
+enum { IT_EACH, IT_EACH_IDX, IT_MAP, IT_SELECT, IT_REJECT, IT_INJECT };
+
+typedef struct {
+    int is_arr;    /* array: index loop over carm_rt_index; otherwise counted integers */
+    val_t recv;    /* the array, or the receiver integer */
+    val_t lo, count;
+    int down;
+    int range_lit; /* receiver was a range literal (there is no value to return) */
+} src_t;
+
+static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk, int kind, const src_t *src, const pm_node_t *init_node) {
+    fn_t *f = g->cur;
+    if (f->nloops >= MAXLOOP) return fail_at(g, at, "loops nested too deeply");
+    int id = lbl(g);
+    char lc[24], lb[24], li[24], lx[24], lp[24];
+    snprintf(lc, sizeof lc, "Ic%d", id);
+    snprintf(lb, sizeof lb, "Ib%d", id);
+    snprintf(li, sizeof li, "Ii%d", id);
+    snprintf(lx, sizeof lx, "Ix%d", id);
+    snprintf(lp, sizeof lp, "Ip%d", id);
+
+    val_t res = nil_val();
+    int acc_slot = -1;
+    char accname[32];
+    if (kind == IT_MAP || kind == IT_SELECT || kind == IT_REJECT) res = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+    if (kind == IT_INJECT) {
+        val_t init = gen_expr(g, init_node, 1);
+        if (g->failed) return init;
+        if (!HAS_VALUE(init.ty)) return fail_at(g, init_node, "the initial value of inject must not be nil (unsupported)");
+        snprintf(accname, sizeof accname, ".acc%d", id);
+        acc_slot = bind_var(g, accname, init);
+    }
+    char cname[32];
+    snprintf(cname, sizeof cname, ".i%d", id);
+    int cslot = bind_var(g, cname, mkval(TY_INT, "0"));
+    if (g->failed) return nil_val();
+
+    E(g, "  br %s()\n%s():\n", lc, lc);
+    val_t i = load_var(g, cslot, TY_INT);
+    int cm = tmp(g);
+    if (src->is_arr) {
+        val_t len = rt_call(g, TY_INT, "carm_rt_len", src->recv.name);
+        E(g, "  %%t%d = slt.i64 %s, %s\n", cm, i.name, len.name);
+    } else {
+        E(g, "  %%t%d = slt.i64 %s, %s\n", cm, i.name, src->count.name);
+    }
+    E(g, "  brif %%t%d, %s(), %s()\n%s():\n", cm, lb, lx, lb);
+
+    val_t elem;
+    if (src->is_arr) {
+        int s1 = tmp(g), s2 = tmp(g);
+        E(g, "  %%t%d = shl.i64 %s, 1\n  %%t%d = or.i64 %%t%d, 1\n", s1, i.name, s2, s1);
+        char args[110];
+        snprintf(args, sizeof args, "%s, %%t%d", src->recv.name, s2);
+        elem = rt_call(g, TY_ANY, "carm_rt_index", args);
+    } else {
+        int t = tmp(g);
+        E(g, "  %%t%d = %s.i64 %s, %s\n", t, src->down ? "sub" : "add", src->lo.name, i.name);
+        elem = mkval(TY_INT, "%%t%d", t);
+    }
+
+    val_t bargs[2];
+    int nb = 1;
+    bargs[0] = elem;
+    if (kind == IT_EACH_IDX) { bargs[1] = i; nb = 2; }
+    if (kind == IT_INJECT) {
+        bargs[0] = load_var(g, acc_slot, f->vars[acc_slot].ty);
+        bargs[1] = elem;
+        nb = 2;
+    }
+
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    loop_t *lpp = &f->loops[f->nloops++];
+    snprintf(lpp->brk, sizeof lpp->brk, "%s", lx);
+    snprintf(lpp->nxt, sizeof lpp->nxt, "%s", li);
+    lpp->brk_used = lpp->nxt_used = 0;
+    lpp->kind = kind >= IT_MAP ? 1 : 0;
+    int floor_saved = f->loop_floor;
+    val_t v = run_block(g, blk, bargs, nb, kind >= IT_MAP);
+    f->loop_floor = floor_saved;
+    f->nloops--;
+    int nxt_used = lpp->nxt_used;
+    if (g->failed) return nil_val();
+
+    int reach_li = 0;
+    if (!f->dead) {
+        reach_li = 1;
+        if (kind == IT_MAP) {
+            char op[48], args[110];
+            to_any(g, v, op, sizeof op);
+            snprintf(args, sizeof args, "%s, %s", res.name, op);
+            rt_call(g, TY_ARR, "carm_rt_arr_push", args);
+            E(g, "  br %s()\n", li);
+        } else if (kind == IT_SELECT || kind == IT_REJECT) {
+            cond_t c = to_cond(g, v);
+            int sel = kind == IT_SELECT;
+            int always = (sel && c.kind == 1) || (!sel && c.kind == 2);
+            int never = (sel && c.kind == 2) || (!sel && c.kind == 1);
+            if (never) {
+                E(g, "  br %s()\n", li);
+            } else {
+                if (!always) {
+                    if (sel) branch(g, c, lp, li); else branch(g, c, li, lp);
+                    E(g, "%s():\n", lp);
+                }
+                char op[48], args[110];
+                to_any(g, elem, op, sizeof op);
+                snprintf(args, sizeof args, "%s, %s", res.name, op);
+                rt_call(g, TY_ARR, "carm_rt_arr_push", args);
+                E(g, "  br %s()\n", li);
+            }
+        } else if (kind == IT_INJECT) {
+            if (!HAS_VALUE(v.ty)) return fail_at(g, at, "the block of inject must return a value (unsupported)");
+            assign_typed(g, at, acc_slot, accname, v);
+            if (g->failed) return nil_val();
+            E(g, "  br %s()\n", li);
+        } else {
+            E(g, "  br %s()\n", li);
+        }
+    }
+    f->dead = 0;
+    if (reach_li || nxt_used) {
+        E(g, "%s():\n", li);
+        val_t i2 = load_var(g, cslot, TY_INT);
+        int t = tmp(g);
+        E(g, "  %%t%d = add.i64 %s, 1\n", t, i2.name);
+        store_var(g, cslot, mkval(TY_INT, "%%t%d", t));
+        E(g, "  br %s()\n", lc);
+    }
+    memcpy(f->defd, d0, sizeof d0);
+    E(g, "%s():\n", lx);
+
+    switch (kind) {
+    case IT_EACH:
+    case IT_EACH_IDX: return src->range_lit ? nil_val() : src->recv;
+    case IT_INJECT: return load_var(g, acc_slot, f->vars[acc_slot].ty);
+    default: return res;
+    }
+}
+
+static val_t gen_loop(gen_t *g, const pm_block_node_t *blk) {
+    fn_t *f = g->cur;
+    if (f->nloops >= MAXLOOP) return fail_msg(g, "loops nested too deeply");
+    int id = lbl(g);
+    char lc[24], lx[24];
+    snprintf(lc, sizeof lc, "Ic%d", id);
+    snprintf(lx, sizeof lx, "Ix%d", id);
+    E(g, "  br %s()\n%s():\n", lc, lc);
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    loop_t *lpp = &f->loops[f->nloops++];
+    snprintf(lpp->brk, sizeof lpp->brk, "%s", lx);
+    snprintf(lpp->nxt, sizeof lpp->nxt, "%s", lc);
+    lpp->brk_used = lpp->nxt_used = lpp->kind = 0;
+    run_block(g, blk, NULL, 0, 0);
+    f->nloops--;
+    int brk = lpp->brk_used;
+    if (g->failed) return nil_val();
+    if (!f->dead) E(g, "  br %s()\n", lc);
+    memcpy(f->defd, d0, sizeof d0);
+    if (!brk) { f->dead = 1; return nil_val(); }
+    f->dead = 0;
+    E(g, "%s():\n", lx);
+    return nil_val();
+}
+
+/* A call of a user-defined method with a block: the method body is compiled right here. */
+static val_t gen_inline_call(gen_t *g, const pm_call_node_t *c, const pm_node_t *n, const pm_block_node_t *blk, const char *name) {
+    fn_t *f = g->cur;
+    deft_t *t = def_find(g, name);
+    if (!t) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "undefined method '%s' (NoMethodError)", name);
+        return fail_at(g, n, msg);
+    }
+    if (f->is_main && f->cur_inl == 0 && n->location.start < t->def_start) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "method '%s' is called before it is defined (NoMethodError)", name);
+        return fail_at(g, n, msg);
+    }
+    uint32_t argc = c->arguments ? c->arguments->arguments.size : 0;
+    if ((int)argc != t->nparams) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "wrong number of arguments for '%s' (given %u, expected %d)", name, argc, t->nparams);
+        return fail_at(g, n, msg);
+    }
+    if (f->ninl >= MAXINL) return fail_at(g, n, "methods with blocks nested too deeply (unsupported)");
+    for (int k = f->cur_inl; k > 0; k = f->inl[k - 1].parent)
+        if (f->inl[k - 1].def == t->def) return fail_at(g, n, "recursive method that takes a block (unsupported)");
+
+    val_t args[MAXPARAM];
+    for (uint32_t i = 0; i < argc; i++) {
+        args[i] = gen_expr(g, c->arguments->arguments.nodes[i], 1);
+        if (g->failed) return nil_val();
+        if (!HAS_VALUE(args[i].ty)) return fail_at(g, c->arguments->arguments.nodes[i], "nil cannot be passed as a method argument yet (unsupported)");
+    }
+
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    int id = lbl(g);
+    inl_t *ctx = &f->inl[f->ninl++];
+    memset(ctx, 0, sizeof *ctx);
+    ctx->blk = blk;
+    ctx->def = t->def;
+    ctx->chain_n = f->nchain;
+    memcpy(ctx->chain, f->chain, sizeof f->chain);
+    ctx->parent = f->cur_inl;
+    snprintf(ctx->exit, sizeof ctx->exit, "Ex%d", id);
+    ctx->ret = TY_UNKNOWN;
+    f->cur_inl = f->ninl;
+    int floor_saved = f->loop_floor;
+    f->loop_floor = f->nloops;
+
+    /* the method body sees only its own variables */
+    f->nchain = 1;
+    f->chain[0] = ++f->nscope;
+    const pm_parameters_node_t *ps = t->def->parameters;
+    for (uint32_t i = 0; i < argc && !g->failed; i++) {
+        char pname[64];
+        text_of(g, ps->requireds.nodes[i]->location, pname, sizeof pname);
+        bind_var(g, pname, args[i]);
+    }
+    const pm_node_t *body = t->def->body;
+    if (!g->failed && body && body->type != PM_STATEMENTS_NODE) {
+        unsupported(g, body, "method body (begin/rescue/ensure)");
+    } else if (!g->failed) {
+        val_t v = gen_stmts(g, (const pm_statements_node_t *)body, 1);
+        if (!g->failed && !f->dead) {
+            if (def_ret_any(g, t->def)) v = box_val(g, v);
+            if (!ctx->ret_set) { ctx->ret = v.ty; ctx->ret_set = 1; }
+            else if (ctx->ret != v.ty) {
+                if (def_ret_any(g, t->def) || g->n_ret_any >= 16) fail_at(g, n, "method returns values of different types (unsupported)");
+                else { g->ret_any_defs[g->n_ret_any++] = t->def; g->restart = 1; g->failed = 1; }
+            }
+            if (!g->failed) {
+                if (HAS_VALUE(v.ty)) {
+                    char op[48];
+                    as_i64(g, v, op, sizeof op);
+                    E(g, "  br %s(%s)\n", ctx->exit, op);
+                } else {
+                    E(g, "  br %s()\n", ctx->exit);
+                }
+            }
+        }
+    }
+    /* back in the caller */
+    f->nchain = ctx->chain_n;
+    memcpy(f->chain, ctx->chain, sizeof f->chain);
+    f->cur_inl = ctx->parent;
+    f->loop_floor = floor_saved;
+    f->ninl--;
+    ty_t rty = ctx->ret;
+    int ret_set = ctx->ret_set;
+    char ex[24];
+    snprintf(ex, sizeof ex, "%s", ctx->exit);
+    if (g->failed) return nil_val();
+    memcpy(f->defd, d0, sizeof d0);
+    f->dead = 0;
+    if (!ret_set) { f->dead = 1; return nil_val(); }
+    if (HAS_VALUE(rty)) {
+        int r = tmp(g), cp = tmp(g);
+        E(g, "%s(%%t%d: i64):\n  %%t%d = add.i64 %%t%d, 0\n", ex, r, cp, r);
+        if (rty == TY_BOOL) {
+            int b = tmp(g);
+            E(g, "  %%t%d = ne.i64 %%t%d, 0\n", b, cp);
+            return mkval(TY_BOOL, "%%t%d", b);
+        }
+        return mkval(rty, "%%t%d", cp);
+    }
+    E(g, "%s():\n", ex);
+    return nil_val();
+}
+
+static val_t gen_block_call(gen_t *g, const pm_node_t *n) {
+    const pm_call_node_t *c = (const pm_call_node_t *)n;
+    if (c->block->type != PM_BLOCK_NODE) return unsupported(g, n, "block argument (&blk)");
+    const pm_block_node_t *blk = (const pm_block_node_t *)c->block;
+    char name[64];
+    text_of(g, c->message_loc, name, sizeof name);
+    uint32_t argc = c->arguments ? c->arguments->arguments.size : 0;
+
+    if (!c->receiver) {
+        if (strcmp(name, "loop") == 0 && argc == 0) return gen_loop(g, blk);
+        if (strcmp(name, "puts") == 0 || strcmp(name, "print") == 0 || strcmp(name, "p") == 0) return unsupported(g, n, "block passed to puts/print/p");
+        return gen_inline_call(g, c, n, blk, name);
+    }
+
+    src_t src;
+    memset(&src, 0, sizeof src);
+    int kind = -1;
+    if (strcmp(name, "each") == 0) kind = IT_EACH;
+    else if (strcmp(name, "each_with_index") == 0) kind = IT_EACH_IDX;
+    else if (strcmp(name, "map") == 0 || strcmp(name, "collect") == 0) kind = IT_MAP;
+    else if (strcmp(name, "select") == 0 || strcmp(name, "filter") == 0) kind = IT_SELECT;
+    else if (strcmp(name, "reject") == 0) kind = IT_REJECT;
+    else if (strcmp(name, "inject") == 0 || strcmp(name, "reduce") == 0) kind = IT_INJECT;
+
+    const pm_node_t *init = NULL;
+    if (kind == IT_INJECT) {
+        if (argc != 1) return unsupported(g, n, "inject without exactly one initial value");
+        init = c->arguments->arguments.nodes[0];
+    } else if (kind >= 0 && argc != 0) {
+        return unsupported(g, n, "iterator with arguments");
+    }
+
+    if (strcmp(name, "times") == 0 && argc == 0) {
+        val_t r = gen_expr(g, c->receiver, 1);
+        if (g->failed) return r;
+        if (r.ty != TY_INT) return fail_at(g, n, "times needs an Integer receiver (unsupported)");
+        src.recv = r;
+        src.lo = mkval(TY_INT, "0");
+        src.count = r;
+        return gen_iter(g, n, blk, IT_EACH, &src, NULL);
+    }
+    if ((strcmp(name, "upto") == 0 || strcmp(name, "downto") == 0) && argc == 1) {
+        int down = name[0] == 'd';
+        val_t r = gen_expr(g, c->receiver, 1);
+        if (g->failed) return r;
+        val_t b = gen_expr(g, c->arguments->arguments.nodes[0], 1);
+        if (g->failed) return b;
+        if (r.ty != TY_INT || b.ty != TY_INT) return fail_at(g, n, "upto/downto need Integers (unsupported)");
+        int d = tmp(g), cnt = tmp(g);
+        E(g, "  %%t%d = sub.i64 %s, %s\n  %%t%d = add.i64 %%t%d, 1\n", d, down ? r.name : b.name, down ? b.name : r.name, cnt, d);
+        src.recv = r;
+        src.lo = r;
+        src.count = mkval(TY_INT, "%%t%d", cnt);
+        src.down = down;
+        return gen_iter(g, n, blk, IT_EACH, &src, NULL);
+    }
+    if (kind < 0) return unsupported(g, n, "method call with a block");
+
+    const pm_range_node_t *rg = as_range(c->receiver);
+    if (rg) {
+        if (!rg->left || !rg->right) return unsupported(g, n, "endless / beginless range");
+        val_t lo = gen_expr(g, rg->left, 1);
+        if (g->failed) return lo;
+        val_t hi = gen_expr(g, rg->right, 1);
+        if (g->failed) return hi;
+        if (lo.ty != TY_INT || hi.ty != TY_INT) return fail_at(g, n, "only ranges of Integers are supported");
+        int d = tmp(g);
+        E(g, "  %%t%d = sub.i64 %s, %s\n", d, hi.name, lo.name);
+        if (rg->base.flags & PM_RANGE_FLAGS_EXCLUDE_END) {
+            src.count = mkval(TY_INT, "%%t%d", d);
+        } else {
+            int cnt = tmp(g);
+            E(g, "  %%t%d = add.i64 %%t%d, 1\n", cnt, d);
+            src.count = mkval(TY_INT, "%%t%d", cnt);
+        }
+        src.lo = lo;
+        src.recv = lo;
+        src.range_lit = 1;
+        return gen_iter(g, n, blk, kind, &src, init);
+    }
+    val_t r = gen_expr(g, c->receiver, 1);
+    if (g->failed) return r;
+    if (r.ty != TY_ARR && r.ty != TY_ANY) return fail_at(g, n, "this iterator needs an Array or a range of Integers (unsupported)");
+    src.is_arr = 1;
+    src.recv = r;
+    return gen_iter(g, n, blk, kind, &src, init);
+}
+
 static const char *OPS[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", NULL };
 static const char *DYN_OP[] = { "carm_rt_add", "carm_rt_sub", "carm_rt_mul", "carm_rt_div", "carm_rt_mod", "carm_rt_eq",
                                 "carm_rt_ne", "carm_rt_lt", "carm_rt_le", "carm_rt_gt", "carm_rt_ge" };
@@ -618,11 +1154,15 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
     /* for indexing, the message location covers "[...]" rather than the method name */
     if (name[0] == '[') snprintf(name, sizeof name, "%s", (n->flags & PM_CALL_NODE_FLAGS_ATTRIBUTE_WRITE) ? "[]=" : "[]");
     uint32_t argc = c->arguments ? c->arguments->arguments.size : 0;
-    if (c->block) return unsupported(g, n, "block");
+    if (c->block) return gen_block_call(g, n);
 
     if (!c->receiver) {
         if (strcmp(name, "puts") == 0) return gen_print(g, c, 1);
         if (strcmp(name, "print") == 0) return gen_print(g, c, 0);
+        if (strcmp(name, "block_given?") == 0 && argc == 0) {
+            fn_t *cf = g->cur;
+            return bool_const(g, cf->cur_inl > 0 && cf->inl[cf->cur_inl - 1].blk != NULL);
+        }
         if (strcmp(name, "p") == 0 && argc == 1) {
             val_t v = gen_expr(g, c->arguments->arguments.nodes[0], 1);
             if (g->failed) return v;
@@ -828,15 +1368,16 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
     case PM_NEXT_NODE: {
         const pm_arguments_node_t *a = n->type == PM_BREAK_NODE ? ((const pm_break_node_t *)n)->arguments : ((const pm_next_node_t *)n)->arguments;
         if (a) return unsupported(g, n, "break/next with a value");
-        if (f->nloops == 0) return unsupported(g, n, "break/next outside a loop");
+        if (f->nloops <= f->loop_floor) return unsupported(g, n, "break/next outside a loop (or directly in the block of a yielding method)");
         loop_t *lp = &f->loops[f->nloops - 1];
+        if (lp->kind == 1) return unsupported(g, n, "break/next in the block of map/select/reject/inject");
         if (n->type == PM_BREAK_NODE) { lp->brk_used = 1; E(g, "  br %s()\n", lp->brk); }
-        else E(g, "  br %s()\n", lp->nxt);
+        else { lp->nxt_used = 1; E(g, "  br %s()\n", lp->nxt); }
         f->dead = 1;
         return nil_val();
     }
     case PM_RETURN_NODE: {
-        if (f->is_main) return unsupported(g, n, "return at top level");
+        if (f->is_main && f->cur_inl == 0) return unsupported(g, n, "return at top level");
         const pm_arguments_node_t *a = ((const pm_return_node_t *)n)->arguments;
         val_t v = nil_val();
         if (a) {
@@ -844,12 +1385,64 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
             v = gen_expr(g, a->arguments.nodes[0], 1);
             if (g->failed) return v;
         }
+        if (f->cur_inl > 0) {
+            /* return from a method that is expanded at its call site: leave through its exit block */
+            inl_t *ctx = &f->inl[f->cur_inl - 1];
+            if (def_ret_any(g, ctx->def)) v = box_val(g, v);
+            if (!ctx->ret_set) { ctx->ret = v.ty; ctx->ret_set = 1; }
+            else if (ctx->ret != v.ty) {
+                if (def_ret_any(g, ctx->def) || g->n_ret_any >= 16) return fail_at(g, n, "method returns values of different types (unsupported)");
+                g->ret_any_defs[g->n_ret_any++] = ctx->def;
+                g->restart = 1;
+                g->failed = 1;
+                return nil_val();
+            }
+            if (HAS_VALUE(v.ty)) {
+                char op[48];
+                as_i64(g, v, op, sizeof op);
+                E(g, "  br %s(%s)\n", ctx->exit, op);
+            } else {
+                E(g, "  br %s()\n", ctx->exit);
+            }
+            f->dead = 1;
+            return nil_val();
+        }
+        if (f->ret_widen) v = box_val(g, v);
         unify_ret(g, f, n, v.ty);
+        if (g->failed) return nil_val();
         char op[48];
         as_i64(g, v, op, sizeof op);
         E(g, "  ret %s\n", op);
         f->dead = 1;
         return nil_val();
+    }
+    case PM_YIELD_NODE: {
+        if (f->cur_inl == 0) return fail_at(g, n, "yield in a method that is not called with a block here (unsupported)");
+        inl_t *ctx = &f->inl[f->cur_inl - 1];
+        if (!ctx->blk) return fail_at(g, n, "no block given (yield)");
+        const pm_arguments_node_t *ya = ((const pm_yield_node_t *)n)->arguments;
+        val_t vals[4];
+        int nv = ya ? (int)ya->arguments.size : 0;
+        if (nv > 4) return unsupported(g, n, "yield with more than 4 values");
+        for (int i = 0; i < nv; i++) {
+            vals[i] = gen_expr(g, ya->arguments.nodes[i], 1);
+            if (g->failed) return vals[i];
+            if (!HAS_VALUE(vals[i].ty)) return fail_at(g, ya->arguments.nodes[i], "nil cannot be yielded yet (unsupported)");
+        }
+        /* the block runs in the scopes of the code that called the method */
+        int saved_n = f->nchain, saved_cur = f->cur_inl, saved_floor = f->loop_floor;
+        int saved_chain[MAXCHAIN];
+        memcpy(saved_chain, f->chain, sizeof saved_chain);
+        f->nchain = ctx->chain_n;
+        memcpy(f->chain, ctx->chain, sizeof f->chain);
+        f->cur_inl = ctx->parent;
+        f->loop_floor = f->nloops;
+        val_t yv = run_block(g, ctx->blk, vals, nv, 1);
+        f->nchain = saved_n;
+        memcpy(f->chain, saved_chain, sizeof saved_chain);
+        f->cur_inl = saved_cur;
+        f->loop_floor = saved_floor;
+        return yv;
     }
     case PM_DEF_NODE: {
         if (!f->is_main) return unsupported(g, n, "nested method definition");
@@ -958,13 +1551,15 @@ static void compile_fn_once(gen_t *g, fn_t *f) {
     } else if (!g->failed) {
         val_t v = gen_stmts(g, (const pm_statements_node_t *)body, 1);
         if (!g->failed && !f->dead) {
+            if (f->ret_widen) v = box_val(g, v);
             unify_ret(g, f, (const pm_node_t *)d, v.ty);
+            if (g->failed) { f->state = 2; g->cur = saved; return; }
             char op[48];
             as_i64(g, v, op, sizeof op);
             E(g, "  ret %s\n", op);
         }
     }
-    if (f->ret == TY_UNKNOWN) f->ret = f->ret_assumed ? TY_INT : TY_NIL;
+    if (f->ret == TY_UNKNOWN) f->ret = f->ret_assumed ? (f->ret_widen ? TY_ANY : TY_INT) : TY_NIL;
     f->state = 2;
     g->cur = saved;
 }
@@ -977,10 +1572,9 @@ static void compile_fn(gen_t *g, fn_t *f) {
         g->failed = 0;
         free(f->body.p);
         memset(&f->body, 0, sizeof f->body);
-        f->nvars = f->dead = f->ntmp = f->nlbl = f->nloops = 0;
+        fn_reset(f);
         f->ret = TY_UNKNOWN;
         f->ret_assumed = 0;
-        memset(f->defd, 0, sizeof f->defd);
     }
     if (!g->failed) fprintf(stderr, "%s: carm: cannot infer variable types in method '%s'\n", g->path, f->name);
     g->failed = 1;
@@ -1177,6 +1771,7 @@ static fn_t *new_fn(gen_t *g) {
     fn_t *f = calloc(1, sizeof *f);
     if (!f) { fprintf(stderr, "carm: out of memory\n"); exit(1); }
     (void)g;
+    f->nchain = 1;
     return f;
 }
 
@@ -1247,8 +1842,7 @@ char *carm_compile(const char *path, const uint8_t *source, size_t len, int *nee
             g.failed = 0;
             free(main_fn->body.p);
             memset(&main_fn->body, 0, sizeof main_fn->body);
-            main_fn->nvars = main_fn->dead = main_fn->ntmp = main_fn->nlbl = main_fn->nloops = 0;
-            memset(main_fn->defd, 0, sizeof main_fn->defd);
+            fn_reset(main_fn);
         }
 
         if (!g.failed) {
