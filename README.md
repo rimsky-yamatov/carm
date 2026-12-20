@@ -17,11 +17,13 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 - `if` / `elsif` / `else` / `unless` (also as modifiers and as expressions), ternary, `while` / `until`, `break` / `next`
 - methods with required parameters (compiled once per tuple of argument types), `return`, recursion
 - Strings (literals, `#{}` interpolation, `+`, `*`, `<<`, `==`, `<`, `length`, `[]`) and Arrays (literals, `[]`, `[]=`, `<<`, `length`, `first`, `last`, nested), `puts` / `print` / `p`
+- blocks: `times`, `upto`, `downto`, `each`, `each_with_index`, `map`, `select`, `reject`, `inject`, `loop`, on arrays and integer ranges
+  (`(1..n)`), with closures over the surrounding variables; user methods that `yield` (and `block_given?`)
 - a garbage collector (non-moving mark & sweep, conservative stack scan) in the C runtime
 
 Programs that only use Integers and literal strings need no runtime and link with Raicho alone; the rest link
 the runtime library (see "Linker backends"). Everything unsupported is rejected with a located error rather than
-miscompiled. Known gaps: Integer overflow aborts (no bignum), no blocks / hashes / classes / floats yet.
+miscompiled. Known gaps: Integer overflow aborts (no bignum); no hashes, classes, exceptions, floats or symbols yet; `proc` / `lambda` / `&block` are not supported.
 Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build
