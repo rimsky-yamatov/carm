@@ -15,10 +15,10 @@
 #include "gen.h"
 #include "prism.h"
 
-typedef enum { TY_UNKNOWN, TY_NIL, TY_INT, TY_BOOL, TY_STR, TY_ARR, TY_ANY } ty_t;
+typedef enum { TY_UNKNOWN, TY_NIL, TY_INT, TY_BOOL, TY_STR, TY_ARR, TY_ANY, TY_SYM, TY_HASH } ty_t;
 
-#define HAS_VALUE(t) ((t) == TY_INT || (t) == TY_BOOL || (t) == TY_STR || (t) == TY_ARR || (t) == TY_ANY)
-#define IS_REF(t) ((t) == TY_STR || (t) == TY_ARR || (t) == TY_ANY)
+#define IS_REF(t) ((t) == TY_STR || (t) == TY_ARR || (t) == TY_ANY || (t) == TY_SYM || (t) == TY_HASH)
+#define HAS_VALUE(t) ((t) == TY_INT || (t) == TY_BOOL || IS_REF(t))
 #define MAXPARAM 8
 
 typedef struct {
@@ -199,7 +199,7 @@ static val_t bool_const(gen_t *g, int value) {
 static cond_t to_cond(gen_t *g, val_t v) {
     cond_t c = { 0, "" };
     if (v.ty == TY_BOOL) snprintf(c.name, sizeof c.name, "%s", v.name);
-    else if (v.ty == TY_INT || v.ty == TY_STR || v.ty == TY_ARR) c.kind = 1; /* always truthy */
+    else if (v.ty == TY_INT || v.ty == TY_STR || v.ty == TY_ARR || v.ty == TY_SYM || v.ty == TY_HASH) c.kind = 1; /* always truthy */
     else if (v.ty == TY_ANY) {
         int a = tmp(g), b = tmp(g), r = tmp(g);
         E(g, "  %%t%d = ne.i64 %s, 0\n  %%t%d = ne.i64 %s, 8\n  %%t%d = and.i8 %%t%d, %%t%d\n", a, v.name, b, v.name, r, a, b);
@@ -273,6 +273,7 @@ static deft_t *def_find(gen_t *g, const char *name) {
 }
 
 static val_t gen_expr(gen_t *g, const pm_node_t *n, int want);
+static val_t gen_index_write(gen_t *g, const pm_node_t *n);
 static val_t gen_stmts(gen_t *g, const pm_statements_node_t *st, int want);
 static void compile_fn(gen_t *g, fn_t *f);
 
@@ -434,7 +435,7 @@ static val_t gen_logic(gen_t *g, const pm_node_t *left, const pm_node_t *right, 
     fn_t *f = g->cur;
     val_t l = gen_expr(g, left, 1);
     if (g->failed || f->dead) return nil_val();
-    if (l.ty == TY_INT || l.ty == TY_STR || l.ty == TY_ARR) {
+    if (l.ty == TY_INT || l.ty == TY_STR || l.ty == TY_ARR || l.ty == TY_SYM || l.ty == TY_HASH) {
         if (is_and) return gen_expr(g, right, 1);
         return l;
     }
@@ -499,7 +500,7 @@ static void unify_ret(gen_t *g, fn_t *f, const pm_node_t *at, ty_t ty) {
 }
 
 static char ty_code(ty_t t) {
-    switch (t) { case TY_INT: return 'i'; case TY_BOOL: return 'b'; case TY_STR: return 's'; case TY_ARR: return 'a'; case TY_ANY: return 'y'; default: return 'n'; }
+    switch (t) { case TY_INT: return 'i'; case TY_BOOL: return 'b'; case TY_STR: return 's'; case TY_ARR: return 'a'; case TY_ANY: return 'y'; case TY_SYM: return 'm'; case TY_HASH: return 'h'; default: return 'n'; }
 }
 
 /* Finds or compiles the instance of a method for these argument types. */
@@ -549,7 +550,8 @@ static val_t gen_call_user(gen_t *g, const pm_call_node_t *c, const pm_node_t *n
     for (uint32_t i = 0; i < argc; i++) {
         val_t a = gen_expr(g, c->arguments->arguments.nodes[i], 1);
         if (g->failed) { free(args.p); return nil_val(); }
-        if (!HAS_VALUE(a.ty)) { free(args.p); return fail_at(g, c->arguments->arguments.nodes[i], "nil cannot be passed as a method argument yet (unsupported)"); }
+        if (a.ty == TY_NIL) a = mkval(TY_ANY, "8");
+        if (!HAS_VALUE(a.ty)) { free(args.p); return fail_at(g, c->arguments->arguments.nodes[i], "unsupported method argument"); }
         char op[48];
         as_i64(g, a, op, sizeof op);
         argty[i] = a.ty;
@@ -600,6 +602,17 @@ static val_t str_value(gen_t *g, const uint8_t *s, size_t len) {
     char args[96];
     snprintf(args, sizeof args, "%%t%d, %zu", p, len);
     return rt_call(g, TY_STR, "carm_rt_str_new", args);
+}
+
+/* A Symbol for the given name. */
+static val_t sym_value(gen_t *g, const char *name, size_t len) {
+    int id = str_global(g, (const uint8_t *)name, len, 0);
+    int p = tmp(g);
+    if (id >= 0) E(g, "  %%t%d = globaladdr @s%d\n", p, id);
+    else E(g, "  %%t%d = globaladdr @nl\n", p);
+    char args[96];
+    snprintf(args, sizeof args, "%%t%d, %zu", p, len);
+    return rt_call(g, TY_SYM, "carm_rt_sym", args);
 }
 
 static val_t gen_print(gen_t *g, const pm_call_node_t *c, int newline) {
@@ -736,11 +749,17 @@ static val_t run_block(gen_t *g, const pm_block_node_t *blk, const val_t *args, 
     return v;
 }
 
-enum { IT_EACH, IT_EACH_IDX, IT_MAP, IT_SELECT, IT_REJECT, IT_INJECT };
+enum { IT_EACH, IT_EACH_IDX, IT_EACH_OBJ, IT_MAP, IT_SELECT, IT_REJECT, IT_INJECT, IT_SORT_BY, IT_MIN_BY, IT_MAX_BY,
+       IT_GROUP_BY, IT_SUM, IT_COUNT, IT_ANY, IT_ALL, IT_FIND };
+
+/* kinds whose block must produce a value: break / next are not supported inside them */
+static int kind_is_value(int kind) { return kind != IT_EACH && kind != IT_EACH_IDX && kind != IT_EACH_OBJ; }
 
 typedef struct {
-    int is_arr;    /* array: index loop over carm_rt_index; otherwise counted integers */
-    val_t recv;    /* the array, or the receiver integer */
+    int is_arr;    /* Array: index loop over carm_rt_len / carm_rt_index */
+    int generic;   /* Hash or dynamic value: carm_rt_iter_len / carm_rt_iter_at (array or hash decided at run time) */
+    ty_t ty;       /* static type of the receiver */
+    val_t recv;    /* the collection, or the receiver integer */
     val_t lo, count;
     int down;
     int range_lit; /* receiver was a range literal (there is no value to return) */
@@ -757,16 +776,38 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     snprintf(lx, sizeof lx, "Ix%d", id);
     snprintf(lp, sizeof lp, "Ip%d", id);
 
-    val_t res = nil_val();
-    int acc_slot = -1;
-    char accname[32];
-    if (kind == IT_MAP || kind == IT_SELECT || kind == IT_REJECT) res = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+    char pn[4][64];
+    int np = blk_params(g, blk, pn, 4);
+    if (np < 0 || g->failed) return nil_val();
+
+    val_t res = nil_val(), res2 = nil_val(), memo = nil_val();
+    int acc_slot = -1, rslot = -1;
+    char accname[32], rname[32];
+    int keyed = kind == IT_SORT_BY || kind == IT_MIN_BY || kind == IT_MAX_BY || kind == IT_GROUP_BY;
+    if (kind == IT_MAP || kind == IT_SUM || keyed) res = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+    if (keyed) res2 = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+    if (kind == IT_SELECT || kind == IT_REJECT || kind == IT_COUNT) {
+        if (src->generic && kind != IT_COUNT) res = rt_call(g, src->ty == TY_HASH ? TY_HASH : TY_ANY, "carm_rt_new_like", src->recv.name);
+        else res = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+    }
     if (kind == IT_INJECT) {
         val_t init = gen_expr(g, init_node, 1);
         if (g->failed) return init;
-        if (!HAS_VALUE(init.ty)) return fail_at(g, init_node, "the initial value of inject must not be nil (unsupported)");
+        if (init.ty == TY_NIL) init = mkval(TY_ANY, "8");
+        if (!HAS_VALUE(init.ty)) return fail_at(g, init_node, "unsupported initial value of inject");
         snprintf(accname, sizeof accname, ".acc%d", id);
         acc_slot = bind_var(g, accname, init);
+    }
+    if (kind == IT_EACH_OBJ) {
+        memo = gen_expr(g, init_node, 1);
+        if (g->failed) return memo;
+        if (memo.ty == TY_NIL) memo = mkval(TY_ANY, "8");
+        if (!HAS_VALUE(memo.ty)) return fail_at(g, init_node, "unsupported object for each_with_object");
+    }
+    if (kind == IT_ANY || kind == IT_ALL || kind == IT_FIND) {
+        snprintf(rname, sizeof rname, ".r%d", id);
+        if (kind == IT_FIND) rslot = bind_var(g, rname, mkval(TY_ANY, "8"));
+        else rslot = bind_var(g, rname, bool_const(g, kind == IT_ALL));
     }
     char cname[32];
     snprintf(cname, sizeof cname, ".i%d", id);
@@ -776,8 +817,8 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     E(g, "  br %s()\n%s():\n", lc, lc);
     val_t i = load_var(g, cslot, TY_INT);
     int cm = tmp(g);
-    if (src->is_arr) {
-        val_t len = rt_call(g, TY_INT, "carm_rt_len", src->recv.name);
+    if (src->is_arr || src->generic) {
+        val_t len = rt_call(g, TY_INT, src->generic ? "carm_rt_iter_len" : "carm_rt_len", src->recv.name);
         E(g, "  %%t%d = slt.i64 %s, %s\n", cm, i.name, len.name);
     } else {
         E(g, "  %%t%d = slt.i64 %s, %s\n", cm, i.name, src->count.name);
@@ -785,7 +826,11 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     E(g, "  brif %%t%d, %s(), %s()\n%s():\n", cm, lb, lx, lb);
 
     val_t elem;
-    if (src->is_arr) {
+    if (src->generic) {
+        char args[110];
+        snprintf(args, sizeof args, "%s, %s", src->recv.name, i.name);
+        elem = rt_call(g, TY_ANY, "carm_rt_iter_at", args);
+    } else if (src->is_arr) {
         int s1 = tmp(g), s2 = tmp(g);
         E(g, "  %%t%d = shl.i64 %s, 1\n  %%t%d = or.i64 %%t%d, 1\n", s1, i.name, s2, s1);
         char args[110];
@@ -797,14 +842,25 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
         elem = mkval(TY_INT, "%%t%d", t);
     }
 
-    val_t bargs[2];
+    val_t bargs[4];
     int nb = 1;
     bargs[0] = elem;
     if (kind == IT_EACH_IDX) { bargs[1] = i; nb = 2; }
-    if (kind == IT_INJECT) {
+    else if (kind == IT_INJECT) {
         bargs[0] = load_var(g, acc_slot, f->vars[acc_slot].ty);
         bargs[1] = elem;
         nb = 2;
+    } else if (kind == IT_EACH_OBJ) {
+        bargs[1] = memo;
+        nb = 2;
+    } else if (np >= 2 && elem.ty == TY_ANY) {
+        /* |a, b| over an element that is an array (or a hash pair) takes it apart */
+        nb = np;
+        for (int j = 0; j < np; j++) {
+            char sargs[110];
+            snprintf(sargs, sizeof sargs, "%s, %d", elem.name, j);
+            bargs[j] = rt_call(g, TY_ANY, "carm_rt_splat", sargs);
+        }
     }
 
     unsigned char d0[MAXV];
@@ -813,9 +869,9 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     snprintf(lpp->brk, sizeof lpp->brk, "%s", lx);
     snprintf(lpp->nxt, sizeof lpp->nxt, "%s", li);
     lpp->brk_used = lpp->nxt_used = 0;
-    lpp->kind = kind >= IT_MAP ? 1 : 0;
+    lpp->kind = kind_is_value(kind);
     int floor_saved = f->loop_floor;
-    val_t v = run_block(g, blk, bargs, nb, kind >= IT_MAP);
+    val_t v = run_block(g, blk, bargs, nb, kind_is_value(kind));
     f->loop_floor = floor_saved;
     f->nloops--;
     int nxt_used = lpp->nxt_used;
@@ -824,31 +880,46 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     int reach_li = 0;
     if (!f->dead) {
         reach_li = 1;
-        if (kind == IT_MAP) {
-            char op[48], args[110];
+        char op[48], args[110];
+        if (kind == IT_MAP || kind == IT_SUM || keyed) {
             to_any(g, v, op, sizeof op);
             snprintf(args, sizeof args, "%s, %s", res.name, op);
             rt_call(g, TY_ARR, "carm_rt_arr_push", args);
+            if (keyed) {
+                to_any(g, elem, op, sizeof op);
+                snprintf(args, sizeof args, "%s, %s", res2.name, op);
+                rt_call(g, TY_ARR, "carm_rt_arr_push", args);
+            }
             E(g, "  br %s()\n", li);
-        } else if (kind == IT_SELECT || kind == IT_REJECT) {
+        } else if (kind == IT_SELECT || kind == IT_REJECT || kind == IT_COUNT || kind == IT_ANY || kind == IT_ALL || kind == IT_FIND) {
             cond_t c = to_cond(g, v);
-            int sel = kind == IT_SELECT;
-            int always = (sel && c.kind == 1) || (!sel && c.kind == 2);
-            int never = (sel && c.kind == 2) || (!sel && c.kind == 1);
+            int truthy_acts = kind != IT_REJECT && kind != IT_ALL; /* the action happens when the block value is truthy */
+            int always = truthy_acts ? c.kind == 1 : c.kind == 2;
+            int never = truthy_acts ? c.kind == 2 : c.kind == 1;
             if (never) {
                 E(g, "  br %s()\n", li);
             } else {
                 if (!always) {
-                    if (sel) branch(g, c, lp, li); else branch(g, c, li, lp);
+                    if (truthy_acts) branch(g, c, lp, li); else branch(g, c, li, lp);
                     E(g, "%s():\n", lp);
                 }
-                char op[48], args[110];
-                to_any(g, elem, op, sizeof op);
-                snprintf(args, sizeof args, "%s, %s", res.name, op);
-                rt_call(g, TY_ARR, "carm_rt_arr_push", args);
-                E(g, "  br %s()\n", li);
+                if (kind == IT_SELECT || kind == IT_REJECT || kind == IT_COUNT) {
+                    to_any(g, elem, op, sizeof op);
+                    snprintf(args, sizeof args, "%s, %s", res.name, op);
+                    rt_call(g, TY_ANY, "carm_rt_collect", args);
+                    E(g, "  br %s()\n", li);
+                } else {
+                    val_t nv;
+                    if (kind == IT_ANY) nv = bool_const(g, 1);
+                    else if (kind == IT_ALL) nv = bool_const(g, 0);
+                    else nv = box_val(g, elem);
+                    store_var(g, rslot, nv);
+                    lpp->brk_used = 1;
+                    E(g, "  br %s()\n", lx);
+                }
             }
         } else if (kind == IT_INJECT) {
+            if (v.ty == TY_NIL) v = mkval(TY_ANY, "8");
             if (!HAS_VALUE(v.ty)) return fail_at(g, at, "the block of inject must return a value (unsupported)");
             assign_typed(g, at, acc_slot, accname, v);
             if (g->failed) return nil_val();
@@ -869,10 +940,33 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     memcpy(f->defd, d0, sizeof d0);
     E(g, "%s():\n", lx);
 
+    char a2[110];
     switch (kind) {
     case IT_EACH:
     case IT_EACH_IDX: return src->range_lit ? nil_val() : src->recv;
+    case IT_EACH_OBJ: return memo;
     case IT_INJECT: return load_var(g, acc_slot, f->vars[acc_slot].ty);
+    case IT_SELECT:
+    case IT_REJECT: return res;
+    case IT_COUNT: return rt_call(g, TY_INT, "carm_rt_len", res.name);
+    case IT_SORT_BY:
+        snprintf(a2, sizeof a2, "%s, %s", res2.name, res.name);
+        return rt_call(g, TY_ARR, "carm_rt_sort_by", a2);
+    case IT_MIN_BY:
+    case IT_MAX_BY:
+        snprintf(a2, sizeof a2, "%s, %s, %d", res2.name, res.name, kind == IT_MAX_BY ? 1 : 0);
+        return rt_call(g, TY_ANY, "carm_rt_minmax_by", a2);
+    case IT_GROUP_BY:
+        snprintf(a2, sizeof a2, "%s, %s", res2.name, res.name);
+        return rt_call(g, TY_HASH, "carm_rt_group_by", a2);
+    case IT_SUM: {
+        val_t nm = sym_value(g, "sum", 3);
+        snprintf(a2, sizeof a2, "%s, %s", res.name, nm.name);
+        return rt_call(g, TY_ANY, "carm_rt_send0", a2);
+    }
+    case IT_ANY:
+    case IT_ALL: return load_var(g, rslot, TY_BOOL);
+    case IT_FIND: return load_var(g, rslot, TY_ANY);
     default: return res;
     }
 }
@@ -931,7 +1025,8 @@ static val_t gen_inline_call(gen_t *g, const pm_call_node_t *c, const pm_node_t 
     for (uint32_t i = 0; i < argc; i++) {
         args[i] = gen_expr(g, c->arguments->arguments.nodes[i], 1);
         if (g->failed) return nil_val();
-        if (!HAS_VALUE(args[i].ty)) return fail_at(g, c->arguments->arguments.nodes[i], "nil cannot be passed as a method argument yet (unsupported)");
+        if (args[i].ty == TY_NIL) args[i] = mkval(TY_ANY, "8");
+        if (!HAS_VALUE(args[i].ty)) return fail_at(g, c->arguments->arguments.nodes[i], "unsupported method argument");
     }
 
     unsigned char d0[MAXV];
@@ -1033,10 +1128,22 @@ static val_t gen_block_call(gen_t *g, const pm_node_t *n) {
     else if (strcmp(name, "select") == 0 || strcmp(name, "filter") == 0) kind = IT_SELECT;
     else if (strcmp(name, "reject") == 0) kind = IT_REJECT;
     else if (strcmp(name, "inject") == 0 || strcmp(name, "reduce") == 0) kind = IT_INJECT;
+    else if (strcmp(name, "each_pair") == 0) kind = IT_EACH;
+    else if (strcmp(name, "each_with_object") == 0) kind = IT_EACH_OBJ;
+    else if (strcmp(name, "find_all") == 0) kind = IT_SELECT;
+    else if (strcmp(name, "sort_by") == 0) kind = IT_SORT_BY;
+    else if (strcmp(name, "min_by") == 0) kind = IT_MIN_BY;
+    else if (strcmp(name, "max_by") == 0) kind = IT_MAX_BY;
+    else if (strcmp(name, "group_by") == 0) kind = IT_GROUP_BY;
+    else if (strcmp(name, "sum") == 0) kind = IT_SUM;
+    else if (strcmp(name, "count") == 0) kind = IT_COUNT;
+    else if (strcmp(name, "any?") == 0) kind = IT_ANY;
+    else if (strcmp(name, "all?") == 0) kind = IT_ALL;
+    else if (strcmp(name, "find") == 0 || strcmp(name, "detect") == 0) kind = IT_FIND;
 
     const pm_node_t *init = NULL;
-    if (kind == IT_INJECT) {
-        if (argc != 1) return unsupported(g, n, "inject without exactly one initial value");
+    if (kind == IT_INJECT || kind == IT_EACH_OBJ) {
+        if (argc != 1) return unsupported(g, n, "this iterator needs exactly one argument (inject: an initial value)");
         init = c->arguments->arguments.nodes[0];
     } else if (kind >= 0 && argc != 0) {
         return unsupported(g, n, "iterator with arguments");
@@ -1092,15 +1199,17 @@ static val_t gen_block_call(gen_t *g, const pm_node_t *n) {
     }
     val_t r = gen_expr(g, c->receiver, 1);
     if (g->failed) return r;
-    if (r.ty != TY_ARR && r.ty != TY_ANY) return fail_at(g, n, "this iterator needs an Array or a range of Integers (unsupported)");
-    src.is_arr = 1;
+    if (r.ty != TY_ARR && r.ty != TY_ANY && r.ty != TY_HASH) return fail_at(g, n, "this iterator needs an Array, a Hash or a range of Integers (unsupported)");
+    src.ty = r.ty;
     src.recv = r;
+    if (r.ty == TY_ARR) src.is_arr = 1;
+    else src.generic = 1;
     return gen_iter(g, n, blk, kind, &src, init);
 }
 
-static const char *OPS[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", NULL };
+static const char *OPS[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "**", NULL };
 static const char *DYN_OP[] = { "carm_rt_add", "carm_rt_sub", "carm_rt_mul", "carm_rt_div", "carm_rt_mod", "carm_rt_eq",
-                                "carm_rt_ne", "carm_rt_lt", "carm_rt_le", "carm_rt_gt", "carm_rt_ge" };
+                                "carm_rt_ne", "carm_rt_lt", "carm_rt_le", "carm_rt_gt", "carm_rt_ge", "carm_rt_pow" };
 
 static val_t bool_of_value(gen_t *g, val_t v) {
     int b = tmp(g);
@@ -1110,6 +1219,17 @@ static val_t bool_of_value(gen_t *g, val_t v) {
 
 static val_t gen_binop(gen_t *g, const pm_node_t *n, int k, val_t a, val_t b) {
     int eq = (k == 5 || k == 6);
+    if (k == 11) {
+        /* Integer power through the runtime; the result is unboxed again when both sides are Integers */
+        if (!HAS_VALUE(a.ty) || !HAS_VALUE(b.ty)) return fail_at(g, n, "operand types are not supported for ** (unsupported)");
+        char xa[48], xb[48], pargs[110];
+        to_any(g, a, xa, sizeof xa);
+        to_any(g, b, xb, sizeof xb);
+        snprintf(pargs, sizeof pargs, "%s, %s", xa, xb);
+        val_t pr = rt_call(g, TY_ANY, "carm_rt_pow", pargs);
+        if (a.ty == TY_INT && b.ty == TY_INT) return rt_call(g, TY_INT, "carm_rt_unbox", pr.name);
+        return pr;
+    }
     if (a.ty == TY_INT && b.ty == TY_INT) {
         switch (k) {
         case 0: return arith(g, "carm_add", a, b);
@@ -1142,10 +1262,115 @@ static val_t gen_binop(gen_t *g, const pm_node_t *n, int k, val_t a, val_t b) {
     if (k == 0 && a.ty == TY_ARR && b.ty == TY_ARR) rty = TY_ARR;
     if (k == 2 && a.ty == TY_STR && b.ty == TY_INT) rty = TY_STR;
     val_t r = rt_call(g, rty, DYN_OP[k], args);
-    return k >= 5 ? bool_of_value(g, r) : r;
+    return (k >= 5 && k <= 10) ? bool_of_value(g, r) : r;
 }
 
-static int ref_receiver(ty_t t) { return t == TY_STR || t == TY_ARR || t == TY_ANY; }
+static val_t gen_index_write(gen_t *g, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    int is_or = n->type == PM_INDEX_OR_WRITE_NODE;
+    const pm_node_t *recv;
+    const pm_arguments_node_t *args;
+    const pm_node_t *value;
+    char op[16] = "";
+    if (is_or) {
+        const pm_index_or_write_node_t *w = (const pm_index_or_write_node_t *)n;
+        recv = w->receiver; args = w->arguments; value = w->value;
+    } else {
+        const pm_index_operator_write_node_t *w = (const pm_index_operator_write_node_t *)n;
+        recv = w->receiver; args = w->arguments; value = w->value;
+        text_of(g, w->binary_operator_loc, op, sizeof op);
+        size_t l = strlen(op);
+        if (l > 0 && op[l - 1] == '=') op[l - 1] = 0;
+    }
+    if (!args || args->arguments.size != 1) return unsupported(g, n, "index assignment with several indexes");
+    val_t r = gen_expr(g, recv, 1);
+    if (g->failed) return r;
+    if (!(r.ty == TY_ARR || r.ty == TY_HASH || r.ty == TY_ANY)) return fail_at(g, n, "indexed assignment needs an Array or Hash (unsupported)");
+    val_t idx = gen_expr(g, args->arguments.nodes[0], 1);
+    if (g->failed) return idx;
+    if (!HAS_VALUE(idx.ty) && idx.ty != TY_NIL) return fail_at(g, n, "unsupported index");
+    char ib[48], a1[110], a3[170];
+    to_any(g, idx, ib, sizeof ib);
+    snprintf(a1, sizeof a1, "%s, %s", r.name, ib);
+    val_t cur = rt_call(g, TY_ANY, "carm_rt_index", a1);
+    if (!is_or) {
+        int k = -1;
+        for (int i = 0; i < 5; i++) if (strcmp(op, OPS[i]) == 0) k = i;
+        if (k < 0) return unsupported(g, n, "compound assignment operator");
+        val_t rhs = gen_expr(g, value, 1);
+        if (g->failed) return rhs;
+        val_t res = gen_binop(g, n, k, cur, rhs);
+        if (g->failed) return res;
+        char rb[48];
+        to_any(g, res, rb, sizeof rb);
+        snprintf(a3, sizeof a3, "%s, %s, %s", r.name, ib, rb);
+        return rt_call(g, TY_ANY, "carm_rt_index_set", a3);
+    }
+    cond_t c = to_cond(g, cur);
+    int id = lbl(g);
+    char ls[24], lj[24];
+    snprintf(ls, sizeof ls, "Ls%d", id);
+    snprintf(lj, sizeof lj, "Lj%d", id);
+    E(g, "  brif %s, %s(%s), %s()\n", c.name, lj, cur.name, ls);
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    E(g, "%s():\n", ls);
+    val_t nv = gen_expr(g, value, 1);
+    if (g->failed) return nv;
+    if (!HAS_VALUE(nv.ty) && nv.ty != TY_NIL) return fail_at(g, n, "unsupported value");
+    char vb[48];
+    to_any(g, nv, vb, sizeof vb);
+    snprintf(a3, sizeof a3, "%s, %s, %s", r.name, ib, vb);
+    rt_call(g, TY_ANY, "carm_rt_index_set", a3);
+    E(g, "  br %s(%s)\n", lj, vb);
+    memcpy(f->defd, d0, sizeof d0);
+    int rr = tmp(g), cp = tmp(g);
+    E(g, "%s(%%t%d: i64):\n  %%t%d = add.i64 %%t%d, 0\n", lj, rr, cp, rr);
+    return mkval(TY_ANY, "%%t%d", cp);
+}
+
+static val_t range_array(gen_t *g, const pm_node_t *at, const pm_range_node_t *rg) {
+    if (!rg->left || !rg->right) return unsupported(g, at, "endless / beginless range");
+    val_t lo = gen_expr(g, rg->left, 1);
+    if (g->failed) return lo;
+    val_t hi = gen_expr(g, rg->right, 1);
+    if (g->failed) return hi;
+    if (lo.ty != TY_INT || hi.ty != TY_INT) return fail_at(g, at, "only ranges of Integers are supported");
+    char a[48], b[48], args[170];
+    to_any(g, lo, a, sizeof a);
+    to_any(g, hi, b, sizeof b);
+    snprintf(args, sizeof args, "%s, %s, %d", a, b, (rg->base.flags & PM_RANGE_FLAGS_EXCLUDE_END) ? 1 : 0);
+    return rt_call(g, TY_ARR, "carm_rt_range_a", args);
+}
+
+/* recv.name(args) for the builtin types: dispatched by name at run time */
+static val_t gen_send(gen_t *g, const pm_node_t *n, val_t r, const char *name, const pm_call_node_t *c, uint32_t argc) {
+    if (argc > 2) return unsupported(g, n, "method call with more than two arguments");
+    if (!HAS_VALUE(r.ty) && r.ty != TY_NIL) return fail_at(g, n, "unsupported receiver");
+    char rb[48], ab[2][48];
+    to_any(g, r, rb, sizeof rb);
+    for (uint32_t i = 0; i < argc; i++) {
+        val_t v = gen_expr(g, c->arguments->arguments.nodes[i], 1);
+        if (g->failed) return v;
+        if (!HAS_VALUE(v.ty) && v.ty != TY_NIL) return fail_at(g, c->arguments->arguments.nodes[i], "unsupported argument");
+        to_any(g, v, ab[i], sizeof ab[i]);
+    }
+    val_t nm = sym_value(g, name, strlen(name));
+    char args[200];
+    if (argc == 0) snprintf(args, sizeof args, "%s, %s", rb, nm.name);
+    else if (argc == 1) snprintf(args, sizeof args, "%s, %s, %s", rb, nm.name, ab[0]);
+    else snprintf(args, sizeof args, "%s, %s, %s, %s", rb, nm.name, ab[0], ab[1]);
+    return rt_call(g, TY_ANY, argc == 0 ? "carm_rt_send0" : argc == 1 ? "carm_rt_send1" : "carm_rt_send2", args);
+}
+
+static int class_code(const char *cn) {
+    static const char *names[] = { "Integer", "Numeric", "String", "Array", "Hash", "Symbol", "NilClass", "TrueClass", "FalseClass", "Object", "Comparable", "Enumerable", NULL };
+    for (int i = 0; names[i]; i++) if (strcmp(cn, names[i]) == 0) return i + 1;
+    if (strcmp(cn, "Float") == 0 || strcmp(cn, "Range") == 0 || strcmp(cn, "Proc") == 0) return 99; /* no such values exist here */
+    return 0;
+}
+
+static int ref_receiver(ty_t t) { return t == TY_STR || t == TY_ARR || t == TY_ANY || t == TY_HASH; }
 
 static val_t gen_call(gen_t *g, const pm_node_t *n) {
     const pm_call_node_t *c = (const pm_call_node_t *)n;
@@ -1179,11 +1404,65 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
         return gen_call_user(g, c, n, name);
     }
 
-    val_t r = gen_expr(g, c->receiver, 1);
+    if (c->receiver->type == PM_CONSTANT_READ_NODE) {
+        char cn[32];
+        text_of(g, c->receiver->location, cn, sizeof cn);
+        if (strcmp(cn, "Hash") == 0 && strcmp(name, "new") == 0 && argc <= 1) {
+            if (argc == 0) return rt_call(g, TY_HASH, "carm_rt_hash_new", "");
+            val_t d = gen_expr(g, c->arguments->arguments.nodes[0], 1);
+            if (g->failed) return d;
+            char db[48];
+            to_any(g, d, db, sizeof db);
+            return rt_call(g, TY_HASH, "carm_rt_hash_new_default", db);
+        }
+        if (strcmp(cn, "Array") == 0 && strcmp(name, "new") == 0 && (argc == 1 || argc == 2)) {
+            val_t cnt = gen_expr(g, c->arguments->arguments.nodes[0], 1);
+            if (g->failed) return cnt;
+            if (cnt.ty != TY_INT) return fail_at(g, n, "Array.new needs an Integer size (unsupported)");
+            char cb[48], fb[48] = "8", args[110];
+            to_any(g, cnt, cb, sizeof cb);
+            if (argc == 2) {
+                val_t fill = gen_expr(g, c->arguments->arguments.nodes[1], 1);
+                if (g->failed) return fill;
+                to_any(g, fill, fb, sizeof fb);
+            }
+            snprintf(args, sizeof args, "%s, %s", cb, fb);
+            return rt_call(g, TY_ARR, "carm_rt_array_new_n", args);
+        }
+        return unsupported(g, n, "method call on a constant (classes are not supported yet)");
+    }
+
+    val_t r;
+    const pm_range_node_t *rg = as_range(c->receiver);
+    if (rg) {
+        if (strcmp(name, "each") == 0 || strcmp(name, "step") == 0) return unsupported(g, n, "range method without a block");
+        r = range_array(g, n, rg);
+    } else {
+        r = gen_expr(g, c->receiver, 1);
+    }
     if (g->failed) return r;
+
+    if (argc == 1 && (strcmp(name, "is_a?") == 0 || strcmp(name, "kind_of?") == 0 || strcmp(name, "instance_of?") == 0)) {
+        const pm_node_t *ca = c->arguments->arguments.nodes[0];
+        if (ca->type == PM_CONSTANT_READ_NODE) {
+            char cn[32];
+            text_of(g, ca->location, cn, sizeof cn);
+            int code = class_code(cn);
+            if (code == 0) return unsupported(g, ca, "class in is_a? (user-defined classes are not supported yet)");
+            char rb[48], args[110];
+            to_any(g, r, rb, sizeof rb);
+            snprintf(args, sizeof args, "%s, %d", rb, code);
+            return bool_of_value(g, rt_call(g, TY_ANY, "carm_rt_is_a", args));
+        }
+    }
 
     if (argc == 0) {
         if (strcmp(name, "-") == 0 || strcmp(name, "-@") == 0) {
+            if (r.ty == TY_ANY) {
+                char margs[110];
+                snprintf(margs, sizeof margs, "1, %s", r.name); /* tagged 0 minus the value */
+                return rt_call(g, TY_ANY, "carm_rt_sub", margs);
+            }
             if (r.ty != TY_INT) return fail_at(g, n, "unary minus needs an Integer (unsupported)");
             return arith(g, "carm_sub", mkval(TY_INT, "0"), r);
         }
@@ -1210,28 +1489,28 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
             to_any(g, r, op, sizeof op);
             return rt_call(g, TY_STR, name[0] == 't' ? "carm_rt_to_s" : "carm_rt_inspect", op);
         }
-        if ((strcmp(name, "first") == 0 || strcmp(name, "last") == 0) && ref_receiver(r.ty)) {
+        if ((strcmp(name, "first") == 0 || strcmp(name, "last") == 0) && ref_receiver(r.ty) && r.ty != TY_HASH) {
             char args[110];
             snprintf(args, sizeof args, "%s, %s", r.name, name[0] == 'f' ? "1" : "-1"); /* tagged 0 and -1 */
             return rt_call(g, TY_ANY, "carm_rt_index", args);
         }
-        return unsupported(g, n, "method call");
+        return gen_send(g, n, r, name, c, 0);
     }
 
     if (argc == 2 && strcmp(name, "[]=") == 0) {
-        if (!ref_receiver(r.ty)) return fail_at(g, n, "[]= needs an Array (unsupported)");
+        if (!ref_receiver(r.ty)) return fail_at(g, n, "[]= needs an Array or Hash (unsupported)");
         val_t i = gen_expr(g, c->arguments->arguments.nodes[0], 1);
         if (g->failed) return i;
         val_t v = gen_expr(g, c->arguments->arguments.nodes[1], 1);
         if (g->failed) return v;
-        if (i.ty != TY_INT) return fail_at(g, n, "array index must be an Integer (unsupported)");
+        if (i.ty != TY_INT && (r.ty == TY_ARR || r.ty == TY_STR)) return fail_at(g, n, "array index must be an Integer (unsupported)");
         char bi[48], bv[48], args[170];
         to_any(g, i, bi, sizeof bi);
         to_any(g, v, bv, sizeof bv);
         snprintf(args, sizeof args, "%s, %s, %s", r.name, bi, bv);
         return rt_call(g, TY_ANY, "carm_rt_index_set", args);
     }
-    if (argc != 1) return unsupported(g, n, "method call");
+    if (argc != 1) return gen_send(g, n, r, name, c, argc);
 
     int k = -1;
     for (int i = 0; OPS[i]; i++) if (strcmp(name, OPS[i]) == 0) { k = i; break; }
@@ -1247,14 +1526,14 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
         if (g->failed) return b;
         char bv[48], args[110];
         if (name[0] == '[') {
-            if (b.ty != TY_INT) return fail_at(g, n, "index must be an Integer (unsupported)");
+            if (b.ty != TY_INT && (r.ty == TY_ARR || r.ty == TY_STR)) return fail_at(g, n, "index must be an Integer (unsupported)");
         }
         to_any(g, b, bv, sizeof bv);
         snprintf(args, sizeof args, "%s, %s", r.name, bv);
         if (name[0] == '[') return rt_call(g, TY_ANY, "carm_rt_index", args);
         return rt_call(g, r.ty, "carm_rt_push", args);
     }
-    return unsupported(g, n, "method call (operator or method not supported yet)");
+    return gen_send(g, n, r, name, c, 1);
 }
 
 static val_t gen_assign(gen_t *g, const pm_node_t *n, pm_location_t name_loc, const pm_node_t *value, const char *binop) {
@@ -1277,7 +1556,8 @@ static val_t gen_assign(gen_t *g, const pm_node_t *n, pm_location_t name_loc, co
         v = gen_expr(g, value, 1);
         if (g->failed) return v;
     }
-    if (!HAS_VALUE(v.ty)) return fail_at(g, n, "nil cannot be stored in a variable yet (unsupported)");
+    if (v.ty == TY_NIL) v = mkval(TY_ANY, "8"); /* nil is stored as a dynamic value */
+    if (!HAS_VALUE(v.ty)) return fail_at(g, n, "unsupported value in assignment");
     if (slot < 0) {
         slot = var_add(f, name, is_widened(f, name) ? TY_ANY : v.ty);
         if (slot < 0) return fail_at(g, n, "too many local variables");
@@ -1427,7 +1707,8 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
         for (int i = 0; i < nv; i++) {
             vals[i] = gen_expr(g, ya->arguments.nodes[i], 1);
             if (g->failed) return vals[i];
-            if (!HAS_VALUE(vals[i].ty)) return fail_at(g, ya->arguments.nodes[i], "nil cannot be yielded yet (unsupported)");
+            if (vals[i].ty == TY_NIL) vals[i] = mkval(TY_ANY, "8");
+            if (!HAS_VALUE(vals[i].ty)) return fail_at(g, ya->arguments.nodes[i], "unsupported value for yield");
         }
         /* the block runs in the scopes of the code that called the method */
         int saved_n = f->nchain, saved_cur = f->cur_inl, saved_floor = f->loop_floor;
@@ -1480,6 +1761,61 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
             }
         }
         return sv;
+    }
+    case PM_SYMBOL_NODE: {
+        const pm_symbol_node_t *sy = (const pm_symbol_node_t *)n;
+        return sym_value(g, (const char *)pm_string_source(&sy->unescaped), pm_string_length(&sy->unescaped));
+    }
+    case PM_HASH_NODE: {
+        const pm_hash_node_t *hn = (const pm_hash_node_t *)n;
+        val_t hv = rt_call(g, TY_HASH, "carm_rt_hash_new", "");
+        for (uint32_t i = 0; i < hn->elements.size && !g->failed; i++) {
+            const pm_node_t *el = hn->elements.nodes[i];
+            if (el->type != PM_ASSOC_NODE) return unsupported(g, el, "hash element (splat / shorthand)");
+            const pm_assoc_node_t *as = (const pm_assoc_node_t *)el;
+            val_t k = gen_expr(g, as->key, 1);
+            if (g->failed) break;
+            val_t v = gen_expr(g, as->value, 1);
+            if (g->failed) break;
+            if (!HAS_VALUE(k.ty) && k.ty != TY_NIL) return fail_at(g, as->key, "unsupported hash key");
+            if (!HAS_VALUE(v.ty) && v.ty != TY_NIL) return fail_at(g, as->value, "unsupported hash value");
+            char kb[48], vb[48], args[170];
+            to_any(g, k, kb, sizeof kb);
+            to_any(g, v, vb, sizeof vb);
+            snprintf(args, sizeof args, "%s, %s, %s", hv.name, kb, vb);
+            rt_call(g, TY_ANY, "carm_rt_hash_set", args);
+        }
+        return hv;
+    }
+    case PM_INDEX_OPERATOR_WRITE_NODE:
+    case PM_INDEX_OR_WRITE_NODE:
+        return gen_index_write(g, n);
+    case PM_LOCAL_VARIABLE_OR_WRITE_NODE: {
+        const pm_local_variable_or_write_node_t *w = (const pm_local_variable_or_write_node_t *)n;
+        char name[64];
+        text_of(g, w->name_loc, name, sizeof name);
+        int slot = var_find(f, name);
+        if (slot < 0 || !f->defd[slot]) return gen_assign(g, n, w->name_loc, w->value, NULL);
+        val_t cur = load_var(g, slot, f->vars[slot].ty);
+        cond_t cd = to_cond(g, cur);
+        if (cd.kind == 1) return cur; /* always truthy: the value is never evaluated */
+        int id = lbl(g);
+        char ls[24], lj[24];
+        snprintf(ls, sizeof ls, "Ls%d", id);
+        snprintf(lj, sizeof lj, "Lj%d", id);
+        if (cd.kind == 2) E(g, "  br %s()\n", ls);
+        else E(g, "  brif %s, %s(), %s()\n", cd.name, lj, ls);
+        unsigned char d0[MAXV];
+        snapshot(f, d0);
+        E(g, "%s():\n", ls);
+        val_t nv = gen_expr(g, w->value, 1);
+        if (g->failed) return nv;
+        if (!HAS_VALUE(nv.ty)) return fail_at(g, n, "nil cannot be stored in a variable yet (unsupported)");
+        assign_typed(g, n, slot, name, nv);
+        if (g->failed) return nil_val();
+        E(g, "  br %s()\n%s():\n", lj, lj);
+        memcpy(f->defd, d0, sizeof d0);
+        return load_var(g, slot, f->vars[slot].ty);
     }
     case PM_ARRAY_NODE: {
         const pm_array_node_t *an = (const pm_array_node_t *)n;
@@ -1748,7 +2084,12 @@ static void emit_rt_decls(buf_t *out) {
         "carm_rt_mul(i64, i64)", "carm_rt_div(i64, i64)", "carm_rt_mod(i64, i64)", "carm_rt_eq(i64, i64)",
         "carm_rt_ne(i64, i64)", "carm_rt_lt(i64, i64)", "carm_rt_le(i64, i64)", "carm_rt_gt(i64, i64)",
         "carm_rt_ge(i64, i64)", "carm_rt_puts(i64)", "carm_rt_print(i64)", "carm_rt_p(i64)", "carm_rt_to_s(i64)",
-        "carm_rt_inspect(i64)", NULL
+        "carm_rt_inspect(i64)", "carm_rt_sym(ptr, i64)", "carm_rt_hash_new()", "carm_rt_hash_new_default(i64)",
+        "carm_rt_hash_set(i64, i64, i64)", "carm_rt_send0(i64, i64)", "carm_rt_send1(i64, i64, i64)",
+        "carm_rt_send2(i64, i64, i64, i64)", "carm_rt_is_a(i64, i64)", "carm_rt_array_new_n(i64, i64)",
+        "carm_rt_pow(i64, i64)", "carm_rt_range_a(i64, i64, i64)", "carm_rt_iter_len(i64)", "carm_rt_iter_at(i64, i64)",
+        "carm_rt_splat(i64, i64)", "carm_rt_new_like(i64)", "carm_rt_collect(i64, i64)", "carm_rt_sort_by(i64, i64)",
+        "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", NULL
     };
     for (int i = 0; DECLS[i]; i++) {
         const char *d = DECLS[i];
