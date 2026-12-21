@@ -98,6 +98,8 @@ typedef struct {
     int restart; /* the current function must be compiled again with wider variable types */
     const pm_def_node_t *ret_any_defs[16]; /* inlined methods whose results are dynamic values */
     int n_ret_any;
+    const pm_node_t *case_any[16]; /* case expressions whose branches have different types: results are dynamic values */
+    int n_case_any;
     fn_t *cur;
     buf_t funcs; /* finished function definitions */
     buf_t data;  /* string globals */
@@ -274,6 +276,7 @@ static deft_t *def_find(gen_t *g, const char *name) {
 
 static val_t gen_expr(gen_t *g, const pm_node_t *n, int want);
 static val_t gen_index_write(gen_t *g, const pm_node_t *n);
+static val_t gen_case(gen_t *g, const pm_node_t *n, int want);
 static val_t gen_stmts(gen_t *g, const pm_statements_node_t *st, int want);
 static void compile_fn(gen_t *g, fn_t *f);
 
@@ -1370,6 +1373,158 @@ static int class_code(const char *cn) {
     return 0;
 }
 
+/* the test of one `when` condition against the case subject: a Bool value */
+static val_t when_test(gen_t *g, const pm_node_t *cond, val_t subj, int has_subj) {
+    if (!has_subj) {
+        val_t v = gen_expr(g, cond, 1);
+        if (g->failed) return v;
+        cond_t c = to_cond(g, v);
+        if (c.kind == 1) return bool_const(g, 1);
+        if (c.kind == 2) return bool_const(g, 0);
+        return mkval(TY_BOOL, "%s", c.name);
+    }
+    if (cond->type == PM_SPLAT_NODE) return unsupported(g, cond, "splat in when");
+    const pm_range_node_t *rg = as_range(cond);
+    if (rg) {
+        if (!rg->left || !rg->right) return unsupported(g, cond, "endless / beginless range in when");
+        val_t lo = gen_expr(g, rg->left, 1);
+        if (g->failed) return lo;
+        val_t hi = gen_expr(g, rg->right, 1);
+        if (g->failed) return hi;
+        if (lo.ty != TY_INT || hi.ty != TY_INT) return fail_at(g, cond, "only ranges of Integers are supported");
+        int excl = (rg->base.flags & PM_RANGE_FLAGS_EXCLUDE_END) ? 1 : 0;
+        if (subj.ty == TY_INT) {
+            val_t a = compare(g, "sle", lo, subj, 0);
+            val_t b = excl ? compare(g, "slt", subj, hi, 0) : compare(g, "sle", subj, hi, 0);
+            int t = tmp(g);
+            E(g, "  %%t%d = and.i8 %s, %s\n", t, a.name, b.name);
+            return mkval(TY_BOOL, "%%t%d", t);
+        }
+        if (!HAS_VALUE(subj.ty)) return bool_const(g, 0);
+        char sb[48], lb[48], hb[48], args[200];
+        to_any(g, subj, sb, sizeof sb);
+        to_any(g, lo, lb, sizeof lb);
+        to_any(g, hi, hb, sizeof hb);
+        snprintf(args, sizeof args, "%s, %s, %s, %d", sb, lb, hb, excl);
+        return bool_of_value(g, rt_call(g, TY_ANY, "carm_rt_range_eqq", args));
+    }
+    if (cond->type == PM_CONSTANT_READ_NODE) {
+        char cn[32];
+        text_of(g, cond->location, cn, sizeof cn);
+        int code = class_code(cn);
+        if (code == 0) return unsupported(g, cond, "class in when (user-defined classes are not supported yet)");
+        char sb[48], args[110];
+        to_any(g, subj, sb, sizeof sb);
+        snprintf(args, sizeof args, "%s, %d", sb, code);
+        return bool_of_value(g, rt_call(g, TY_ANY, "carm_rt_is_a", args));
+    }
+    val_t cv = gen_expr(g, cond, 1);
+    if (g->failed) return cv;
+    return gen_binop(g, cond, 5, cv, subj); /* condition === subject is == for literals */
+}
+
+static int case_widened(const gen_t *g, const pm_node_t *n) {
+    for (int i = 0; i < g->n_case_any; i++) if (g->case_any[i] == n) return 1;
+    return 0;
+}
+
+static val_t gen_case(gen_t *g, const pm_node_t *n, int want) {
+    fn_t *f = g->cur;
+    const pm_case_node_t *cn = (const pm_case_node_t *)n;
+    int widen = case_widened(g, n);
+    int has_subj = cn->predicate != NULL;
+    val_t subj = nil_val();
+    if (has_subj) {
+        subj = gen_expr(g, cn->predicate, 1);
+        if (g->failed) return subj;
+        if (subj.ty == TY_NIL) subj = mkval(TY_ANY, "8");
+        if (!HAS_VALUE(subj.ty)) return fail_at(g, cn->predicate, "unsupported case subject");
+    }
+    int id = lbl(g);
+    char lj[24];
+    snprintf(lj, sizeof lj, "Cj%d", id);
+    unsigned char d0[MAXV], dacc[MAXV];
+    snapshot(f, d0);
+    int have_acc = 0;
+    ty_t joined = TY_UNKNOWN;
+    int live_arms = 0;
+
+    /* finishes an arm: branch to the join block with its value */
+#define ARM_END(vexpr) do { \
+        val_t av_ = (vexpr); \
+        if (!f->dead && !g->failed) { \
+            if (widen && want) av_ = box_val(g, av_); \
+            ty_t at_ = (want && HAS_VALUE(av_.ty)) ? av_.ty : TY_NIL; \
+            if (live_arms > 0 && at_ != joined) { \
+                if (widen || g->n_case_any >= 16) { fail_at(g, n, "branches of case have different types (unsupported)"); } \
+                else { g->case_any[g->n_case_any++] = n; g->restart = 1; g->failed = 1; } \
+            } else { \
+                joined = at_; \
+                if (at_ != TY_NIL) { char op_[48]; as_i64(g, av_, op_, sizeof op_); E(g, "  br %s(%s)\n", lj, op_); } \
+                else E(g, "  br %s()\n", lj); \
+                live_arms++; \
+                unsigned char dn_[MAXV]; snapshot(f, dn_); \
+                if (!have_acc) { memcpy(dacc, dn_, sizeof dacc); have_acc = 1; } \
+                else for (int q_ = 0; q_ < MAXV; q_++) dacc[q_] = dacc[q_] && dn_[q_]; \
+            } \
+        } \
+    } while (0)
+
+    for (uint32_t w = 0; w < cn->conditions.size && !g->failed; w++) {
+        const pm_node_t *wn = cn->conditions.nodes[w];
+        if (wn->type != PM_WHEN_NODE) return unsupported(g, wn, "case clause");
+        const pm_when_node_t *wh = (const pm_when_node_t *)wn;
+        char lb[32], ln[32];
+        snprintf(lb, sizeof lb, "Cw%d_%u", id, w);
+        snprintf(ln, sizeof ln, "Cn%d_%u", id, w);
+        for (uint32_t k = 0; k < wh->conditions.size && !g->failed; k++) {
+            val_t t = when_test(g, wh->conditions.nodes[k], subj, has_subj);
+            if (g->failed) break;
+            if (k + 1 == wh->conditions.size) {
+                E(g, "  brif %s, %s(), %s()\n", t.name, lb, ln);
+            } else {
+                char lc[32];
+                snprintf(lc, sizeof lc, "Cc%d_%u_%u", id, w, k);
+                E(g, "  brif %s, %s(), %s()\n%s():\n", t.name, lb, lc, lc);
+            }
+        }
+        if (g->failed) break;
+        memcpy(f->defd, d0, sizeof d0);
+        f->dead = 0;
+        E(g, "%s():\n", lb);
+        val_t av = gen_stmts(g, wh->statements, want);
+        ARM_END(av);
+        E(g, "%s():\n", ln);
+    }
+    if (g->failed) return nil_val();
+    /* the else branch (or nil when nothing matched) */
+    memcpy(f->defd, d0, sizeof d0);
+    f->dead = 0;
+    if (cn->else_clause) {
+        val_t av = gen_stmts(g, cn->else_clause->statements, want);
+        ARM_END(av);
+    } else {
+        ARM_END(nil_val());
+    }
+#undef ARM_END
+    if (g->failed) return nil_val();
+    if (live_arms == 0) { f->dead = 1; return nil_val(); }
+    f->dead = 0;
+    memcpy(f->defd, dacc, sizeof dacc);
+    if (joined != TY_NIL) {
+        int r = tmp(g), cp = tmp(g);
+        E(g, "%s(%%t%d: i64):\n  %%t%d = add.i64 %%t%d, 0\n", lj, r, cp, r);
+        if (joined == TY_BOOL) {
+            int b = tmp(g);
+            E(g, "  %%t%d = ne.i64 %%t%d, 0\n", b, cp);
+            return mkval(TY_BOOL, "%%t%d", b);
+        }
+        return mkval(joined, "%%t%d", cp);
+    }
+    E(g, "%s():\n", lj);
+    return nil_val();
+}
+
 static int ref_receiver(ty_t t) { return t == TY_STR || t == TY_ARR || t == TY_ANY || t == TY_HASH; }
 
 static val_t gen_call(gen_t *g, const pm_node_t *n) {
@@ -1790,6 +1945,7 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
     case PM_INDEX_OPERATOR_WRITE_NODE:
     case PM_INDEX_OR_WRITE_NODE:
         return gen_index_write(g, n);
+    case PM_CASE_NODE: return gen_case(g, n, want);
     case PM_LOCAL_VARIABLE_OR_WRITE_NODE: {
         const pm_local_variable_or_write_node_t *w = (const pm_local_variable_or_write_node_t *)n;
         char name[64];
@@ -2089,7 +2245,7 @@ static void emit_rt_decls(buf_t *out) {
         "carm_rt_send2(i64, i64, i64, i64)", "carm_rt_is_a(i64, i64)", "carm_rt_array_new_n(i64, i64)",
         "carm_rt_pow(i64, i64)", "carm_rt_range_a(i64, i64, i64)", "carm_rt_iter_len(i64)", "carm_rt_iter_at(i64, i64)",
         "carm_rt_splat(i64, i64)", "carm_rt_new_like(i64)", "carm_rt_collect(i64, i64)", "carm_rt_sort_by(i64, i64)",
-        "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", NULL
+        "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", "carm_rt_range_eqq(i64, i64, i64, i64)", NULL
     };
     for (int i = 0; DECLS[i]; i++) {
         const char *d = DECLS[i];
