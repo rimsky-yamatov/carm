@@ -73,6 +73,7 @@ VALUE carm_rt_is_a(VALUE v, int64_t cls);
 VALUE carm_rt_array_new_n(VALUE n, VALUE fill);
 VALUE carm_rt_pow(VALUE a, VALUE b);
 VALUE carm_rt_range_a(VALUE lo, VALUE hi, int64_t exclusive);
+VALUE carm_rt_range_eqq(VALUE v, VALUE lo, VALUE hi, int64_t exclusive);
 VALUE carm_rt_sort_by(VALUE elems, VALUE keys);
 VALUE carm_rt_minmax_by(VALUE elems, VALUE keys, int64_t want_max);
 VALUE carm_rt_group_by(VALUE elems, VALUE keys);

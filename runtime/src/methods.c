@@ -731,3 +731,12 @@ VALUE carm_rt_group_by(VALUE elems, VALUE keys) {
     }
     return h;
 }
+
+/* Range#=== for Integer ranges: false for anything that is not an Integer */
+VALUE carm_rt_range_eqq(VALUE v, VALUE lo, VALUE hi, int64_t exclusive) {
+    if (!V_IS_FIX(v)) return V_FALSE;
+    int64_t x = V_UNFIX(v), a = V_UNFIX(lo), b = V_UNFIX(hi);
+    if (x < a) return V_FALSE;
+    if (exclusive) return V_BOOL(x < b);
+    return V_BOOL(x <= b);
+}
