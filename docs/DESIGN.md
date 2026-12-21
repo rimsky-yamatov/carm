@@ -56,8 +56,9 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 | 1b-1 | ランタイム: 値のタグ表現、GC、String / Array、動的な変数、メソッドの型別特殊化 | 完了 |
 | 1b-2 | ブロック(`each` / `map` / `times` / `inject` / `loop` など、`yield`) | 完了 |
 | 1b-3 | Symbol、Hash、組み込みメソッドの名前呼び出し、ブロックのイテレータの拡張 | 完了 |
-| 1b-4 | `case` / `when`、Float、例外(`raise` / `rescue`)、文字列の書式、`proc` / `lambda` | 未着手 |
-| 1b-5 | クラス / モジュール、インスタンス変数、`attr_*`、`Struct` | 未着手 |
+| 1b-4 | `case` / `when` | 完了 |
+| 1b-5 | Float、例外(`raise` / `rescue`)、文字列の書式、`proc` / `lambda` | 未着手 |
+| 1b-6 | クラス / モジュール、インスタンス変数、`attr_*`、`Struct` | 未着手 |
 | 2 | 構文の全対応(ruby/spec で検証) | 未着手 |
 | 3 | gem の束ね | 未着手 |
 | 4 | eval、型推論による最適化 | 未着手 |
@@ -93,6 +94,19 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 - **反復**: Hash と型の分からない値(`Any`)は `carm_rt_iter_len` / `carm_rt_iter_at` で反復し、要素が配列なら
   ブロックの `|a, b|` に分解する(`carm_rt_splat`)。`select` / `reject` は元のコレクションの種類(配列か Hash)で結果を作る。
 - **早期終了**: `any?` / `all?` / `find` は結果を入れる隠し変数と出口への分岐で作り、ブロックが不要な要素を評価しない。
+
+### `case` / `when`(M1b-4)
+`when` の条件は、リテラルは `==`、整数の範囲は範囲判定(`carm_rt_range_eqq`)、定数(`Integer` など)は `is_a?` で判定し、
+主語のない `case` は各条件の真偽をそのまま使う。分岐の値の型が食い違う場合(`nil` を含む、`else` なしなど)は、全分岐を動的な値にしてコンパイルし直す。
+
+### 最新の Raicho / rcc で分かったこと(2026-12-21 時点)
+- rcc に x86-64 のインライン・アセンブラ(自前のアセンブラ)が入り、`syscall` を C から直接呼べるようになった。
+  実験で、libc なし・cc なしの静的 ELF(`write` / `exit_group` / `brk`)が rcc だけで作れることを確認した。
+  `native` リンカ(cc に頼らない経路)の実現性が出てきた。
+- 制約: レジスタを多く使う asm は "asm uses too many registers" で拒否される(6 引数の `mmap` が書けない。`brk` での確保は可能)。
+  `__attribute__((naked))` は実質効かず、asm 内の `ret` は補助関数から戻るだけになる。`.s` 入力を混ぜるとシステムの cc でのリンクになる。
+- libc なしにするには、`malloc` / `memcpy` / `snprintf` / `qsort` / `setjmp` などをランタイム側で用意する必要がある(未着手)。
+- `__int128` の演算が使えるようになったので、Bignum の実装に使える。
 
 ### Raicho / rcc 側で見つかった問題
 - **未定義シンボルの型**(Raicho で修正済み、`83747a1` 以降): ELF オブジェクトが未定義の関数シンボルを `STT_FUNC` で書くと、
