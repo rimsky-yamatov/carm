@@ -101,6 +101,12 @@ VALUE carm_rt_arr_push(VALUE av, VALUE v) {
 /* ---- generic methods ---- */
 
 int64_t carm_rt_len(VALUE v) {
+    if (V_TYPE(v) == T_OBJECT) {
+        VALUE r;
+        if (carm_om_respond(v, "length")) r = carm_om_call(v, "length", 0, NULL);
+        else r = carm_om_call(v, "size", 0, NULL);
+        return carm_rt_unbox(r);
+    }
     carm_str *s = str_of(v);
     if (s) return utf8_len(s);
     carm_arr *a = arr_of(v);
@@ -110,9 +116,13 @@ int64_t carm_rt_len(VALUE v) {
     carm_die("NoMethodError: undefined method 'length'");
 }
 
-VALUE carm_rt_empty_p(VALUE v) { return V_BOOL(carm_rt_len(v) == 0); }
+VALUE carm_rt_empty_p(VALUE v) {
+    if (carm_om_respond(v, "empty?")) return carm_om_call(v, "empty?", 0, NULL);
+    return V_BOOL(carm_rt_len(v) == 0);
+}
 
 VALUE carm_rt_index(VALUE r, VALUE iv) {
+    if (V_TYPE(r) == T_OBJECT) return carm_om_call(r, "[]", 1, &iv);
     if (carm_hash_of(r)) return carm_rt_hash_get(r, iv);
     int64_t i = carm_rt_unbox(iv);
     carm_arr *a = arr_of(r);
@@ -134,6 +144,13 @@ VALUE carm_rt_index(VALUE r, VALUE iv) {
 }
 
 VALUE carm_rt_index_set(VALUE r, VALUE iv, VALUE v) {
+    if (V_TYPE(r) == T_OBJECT) {
+        VALUE args[2];
+        args[0] = iv;
+        args[1] = v;
+        carm_om_call(r, "[]=", 2, args);
+        return v;
+    }
     if (carm_hash_of(r)) return carm_rt_hash_set(r, iv, v);
     carm_arr *a = arr_of(r);
     if (!a) carm_die("NoMethodError: undefined method '[]='");
@@ -146,6 +163,7 @@ VALUE carm_rt_index_set(VALUE r, VALUE iv, VALUE v) {
 }
 
 VALUE carm_rt_push(VALUE r, VALUE v) {
+    if (V_TYPE(r) == T_OBJECT) return carm_om_call(r, "<<", 1, &v);
     if (arr_of(r)) return carm_rt_arr_push(r, v);
     carm_str *s = str_of(r);
     if (s) {
@@ -160,6 +178,8 @@ VALUE carm_rt_push(VALUE r, VALUE v) {
 
 int carm_val_eq(VALUE a, VALUE b) {
     if (a == b) return 1;
+    int user_result = 0;
+    if (carm_om_user_eq(a, b, &user_result)) return user_result;
     carm_str *x = str_of(a), *y = str_of(b);
     if (x != NULL) {
         if (y == NULL) return 0;
@@ -193,6 +213,8 @@ VALUE carm_rt_eq(VALUE a, VALUE b) { return V_BOOL(carm_val_eq(a, b)); }
 VALUE carm_rt_ne(VALUE a, VALUE b) { return V_BOOL(!carm_val_eq(a, b)); }
 
 int carm_val_cmp(VALUE a, VALUE b) {
+    int user_result = 0;
+    if (carm_om_user_cmp(a, b, &user_result)) return user_result;
     if (V_IS_FIX(a)) {
         if (V_IS_FIX(b)) {
             int64_t i = V_UNFIX(a), j = V_UNFIX(b);
@@ -242,7 +264,14 @@ int carm_val_cmp(VALUE a, VALUE b) {
     carm_die("ArgumentError: comparison failed");
 }
 
-VALUE carm_rt_lt(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) < 0); }
+static VALUE user_op(VALUE a, const char *op, VALUE b) {
+    return carm_om_call(a, op, 1, &b);
+}
+
+VALUE carm_rt_lt(VALUE a, VALUE b) {
+    if (carm_om_respond(a, "<")) return V_BOOL(V_TRUTHY(user_op(a, "<", b)));
+    return V_BOOL(carm_val_cmp(a, b) < 0);
+}
 VALUE carm_rt_le(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) <= 0); }
 VALUE carm_rt_gt(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) > 0); }
 VALUE carm_rt_ge(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) >= 0); }
@@ -253,6 +282,7 @@ static int64_t need_int(VALUE v) {
 }
 
 VALUE carm_rt_add(VALUE a, VALUE b) {
+    if (V_TYPE(a) == T_OBJECT) return user_op(a, "+", b);
     if (V_IS_FIX(a) && V_IS_FIX(b)) return carm_rt_box(V_UNFIX(a) + V_UNFIX(b));
     carm_str *x = str_of(a), *y = str_of(b);
     if (x && y) {
@@ -270,6 +300,7 @@ VALUE carm_rt_add(VALUE a, VALUE b) {
 }
 
 VALUE carm_rt_sub(VALUE a, VALUE b) {
+    if (V_TYPE(a) == T_OBJECT) return user_op(a, "-", b);
     carm_arr *p = arr_of(a), *q = arr_of(b);
     if (p != NULL) {
         if (q != NULL) {
@@ -304,6 +335,7 @@ VALUE carm_rt_pow(VALUE a, VALUE b) {
 }
 
 VALUE carm_rt_mul(VALUE a, VALUE b) {
+    if (V_TYPE(a) == T_OBJECT) return user_op(a, "*", b);
     carm_str *x = str_of(a);
     if (x && V_IS_FIX(b)) {
         int64_t n = V_UNFIX(b);
@@ -319,6 +351,7 @@ VALUE carm_rt_mul(VALUE a, VALUE b) {
 }
 
 VALUE carm_rt_div(VALUE a, VALUE b) {
+    if (V_TYPE(a) == T_OBJECT) return user_op(a, "/", b);
     int64_t x = need_int(a), y = need_int(b);
     if (y == 0) carm_die("divided by 0 (ZeroDivisionError)");
     int64_t q = x / y;
@@ -327,6 +360,7 @@ VALUE carm_rt_div(VALUE a, VALUE b) {
 }
 
 VALUE carm_rt_mod(VALUE a, VALUE b) {
+    if (V_TYPE(a) == T_OBJECT) return user_op(a, "%", b);
     int64_t x = need_int(a), y = need_int(b);
     if (y == 0) carm_die("divided by 0 (ZeroDivisionError)");
     int64_t r = x % y;
@@ -338,6 +372,8 @@ VALUE carm_rt_mod(VALUE a, VALUE b) {
 
 VALUE carm_rt_to_s(VALUE v) {
     if (str_of(v)) return v;
+    if (V_TYPE(v) == T_OBJECT) return carm_om_to_s(v);
+    if (V_TYPE(v) == T_CLASS) return carm_om_to_s(v);
     char buf[64];
     if (V_IS_FIX(v)) { int n = snprintf(buf, sizeof buf, "%lld", (long long)V_UNFIX(v)); return carm_rt_str_new(buf, n); }
     if (V_IS_SYM(v)) {
@@ -408,6 +444,8 @@ void carm_inspect_into(VALUE out, VALUE v) {
         carm_rt_str_cat_bytes(out, "]", 1);
         return;
     }
+    if (V_TYPE(v) == T_OBJECT) { carm_om_inspect_into(out, v); return; }
+    if (V_TYPE(v) == T_CLASS) { carm_om_inspect_into(out, v); return; }
     carm_hash *hh = carm_hash_of(v);
     if (hh) {
         if (hh->len == 0) { carm_rt_str_cat_bytes(out, "{}", 2); return; }

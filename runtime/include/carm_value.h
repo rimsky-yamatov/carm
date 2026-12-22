@@ -22,6 +22,7 @@ typedef int64_t VALUE;
 #define V_FALSE ((VALUE)0x00)
 #define V_NIL ((VALUE)0x08)
 #define V_TRUE ((VALUE)0x10)
+#define V_UNDEF ((VALUE)0x18) /* a missing optional argument; never visible to programs */
 
 #define V_IS_FIX(v) (((v) & 1) != 0)
 #define V_IS_SYM(v) (((v) & 0xff) == 0x0c)
@@ -36,7 +37,7 @@ typedef int64_t VALUE;
 #define FIX_MAX ((int64_t)0x3fffffffffffffffLL)
 #define FIX_MIN (-FIX_MAX - 1)
 
-enum { T_STRING = 1, T_ARRAY = 2, T_HASH = 3 };
+enum { T_STRING = 1, T_ARRAY = 2, T_HASH = 3, T_OBJECT = 4, T_CLASS = 5 };
 
 typedef struct carm_hdr {
     uint8_t type;
@@ -70,16 +71,46 @@ typedef struct {
     VALUE def; /* default value for missing keys */
 } carm_hash;
 
+/* user-defined methods: compiled functions taking (self, args...) as VALUEs, or attribute accessors */
+typedef struct {
+    VALUE name; /* symbol */
+    int kind;   /* 1 compiled function, 2 attr_reader, 3 attr_writer */
+    void *fn;
+    int min_args, max_args;
+    int64_t ivar;
+} carm_method;
+
+typedef struct carm_class {
+    carm_hdr h;
+    char *name;
+    struct carm_class *super;
+    carm_method *methods;
+    int64_t nmethods, cmethods;
+    carm_method *smethods; /* singleton (class-level) methods */
+    int64_t nsmethods, csmethods;
+} carm_class;
+
+typedef struct {
+    carm_hdr h;
+    carm_class *cls;
+    int64_t n, cap;
+    int64_t *ids;
+    VALUE *vals;
+} carm_obj;
+
 #define V_PTR(v) ((carm_hdr *)(uintptr_t)(v))
 #define V_TYPE(v) (V_IS_HEAP(v) ? V_PTR(v)->type : 0)
 
 static inline carm_str *carm_str_of(VALUE v) { return (V_TYPE(v) == T_STRING) ? (carm_str *)V_PTR(v) : NULL; }
 static inline carm_arr *carm_arr_of(VALUE v) { return (V_TYPE(v) == T_ARRAY) ? (carm_arr *)V_PTR(v) : NULL; }
+static inline carm_obj *carm_obj_of(VALUE v) { return (V_TYPE(v) == T_OBJECT) ? (carm_obj *)V_PTR(v) : NULL; }
+static inline carm_class *carm_class_of_v(VALUE v) { return (V_TYPE(v) == T_CLASS) ? (carm_class *)V_PTR(v) : NULL; }
 static inline carm_hash *carm_hash_of(VALUE v) { return (V_TYPE(v) == T_HASH) ? (carm_hash *)V_PTR(v) : NULL; }
 
 /* gc.c */
 void carm_rt_init(void *stack_base);
 void *carm_alloc_obj(int type, size_t size);
 void carm_die(const char *msg) __attribute__((noreturn));
+void carm_om_roots(void (*mark)(VALUE));
 
 #endif

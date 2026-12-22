@@ -51,6 +51,13 @@ static void drain(void) {
         if (h->type == T_ARRAY) {
             carm_arr *a = (carm_arr *)h;
             for (int64_t i = 0; i < a->len; i++) mark_value(a->p[i]);
+        } else if (h->type == T_OBJECT) {
+            carm_obj *o = (carm_obj *)h;
+            push_mark((carm_hdr *)o->cls);
+            for (int64_t i = 0; i < o->n; i++) mark_value(o->vals[i]);
+        } else if (h->type == T_CLASS) {
+            carm_class *c = (carm_class *)h;
+            if (c->super) push_mark((carm_hdr *)c->super);
         } else if (h->type == T_HASH) {
             carm_hash *t = (carm_hash *)h;
             for (int64_t i = 0; i < t->len; i++) {
@@ -68,6 +75,13 @@ static void free_obj(carm_hdr *h) {
     else if (h->type == T_HASH) {
         free(((carm_hash *)h)->ents);
         free(((carm_hash *)h)->idx);
+    } else if (h->type == T_OBJECT) {
+        free(((carm_obj *)h)->ids);
+        free(((carm_obj *)h)->vals);
+    } else if (h->type == T_CLASS) {
+        free(((carm_class *)h)->name);
+        free(((carm_class *)h)->methods);
+        free(((carm_class *)h)->smethods);
     }
     free(h);
 }
@@ -110,6 +124,7 @@ static void collect(void) {
             if (hit) push_mark((carm_hdr *)w);
         }
     }
+    carm_om_roots(mark_value); /* constants (classes and user constants) */
     drain();
     free(tab);
 
@@ -123,6 +138,8 @@ static void collect(void) {
     gc_threshold = (live * 64 > (8u << 20)) ? live * 64 : (8u << 20);
 }
 
+void carm_om_init(void);
+
 void carm_rt_init(void *base) {
     stack_base = base;
     const char *s = getenv("CARM_GC_STRESS");
@@ -132,6 +149,7 @@ void carm_rt_init(void *base) {
             if (*s != '0') stress = 1;
         }
     }
+    carm_om_init();
 }
 
 void *carm_alloc_obj(int type, size_t size) {

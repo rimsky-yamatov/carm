@@ -10,7 +10,7 @@ CARM_OBJS  := $(CARM_SRCS:src/%.c=$(BUILD)/obj/carm/%.o)
 PRISM_CFLAGS := -std=c99 -O2 -fvisibility=hidden -w -Ithird_party/prism/include
 CARM_CFLAGS  := -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -Ithird_party/prism/include
 
-RT_SRCS := runtime/src/platform_posix.c runtime/src/gc.c runtime/src/object.c runtime/src/hash.c runtime/src/methods.c
+RT_SRCS := runtime/src/platform_posix.c runtime/src/gc.c runtime/src/object.c runtime/src/hash.c runtime/src/methods.c runtime/src/classes.c
 RT_OBJS := $(RT_SRCS:runtime/src/%.c=$(BUILD)/obj/rt/%.o)
 
 all: $(BUILD)/carm $(BUILD)/raicho $(BUILD)/rcc $(BUILD)/libcarmrt.a

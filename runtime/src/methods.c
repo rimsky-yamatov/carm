@@ -257,6 +257,8 @@ static VALUE int_to_s_base(int64_t v, int64_t base) {
 /* ---- dispatch ---- */
 
 VALUE carm_rt_send0(VALUE r, VALUE sym) {
+    if (V_TYPE(r) == T_OBJECT) return carm_rt_sendv(r, sym, 0, NULL);
+    if (V_TYPE(r) == T_CLASS) return carm_rt_sendv(r, sym, 0, NULL);
     const char *name = carm_sym_name(sym, NULL);
 
     if (V_IS_FIX(r)) {
@@ -317,6 +319,14 @@ VALUE carm_rt_send0(VALUE r, VALUE sym) {
         if (is_name(name, "pop")) {
             if (a->len == 0) return V_NIL;
             return a->p[--a->len];
+        }
+        if (is_name(name, "first")) {
+            if (a->len == 0) return V_NIL;
+            return a->p[0];
+        }
+        if (is_name(name, "last")) {
+            if (a->len == 0) return V_NIL;
+            return a->p[a->len - 1];
         }
         if (is_name(name, "shift")) {
             if (a->len == 0) return V_NIL;
@@ -413,6 +423,7 @@ VALUE carm_rt_send0(VALUE r, VALUE sym) {
     }
 
     if (is_name(name, "nil?")) return V_BOOL(r == V_NIL);
+    if (is_name(name, "class")) return carm_rt_class_of(r);
     if (is_name(name, "freeze")) return r;
     if (is_name(name, "itself")) return r;
     if (is_name(name, "dup")) return r;
@@ -425,6 +436,8 @@ VALUE carm_rt_send0(VALUE r, VALUE sym) {
 }
 
 VALUE carm_rt_send1(VALUE r, VALUE sym, VALUE x) {
+    if (V_TYPE(r) == T_OBJECT) return carm_rt_sendv(r, sym, 1, &x);
+    if (V_TYPE(r) == T_CLASS) return carm_rt_sendv(r, sym, 1, &x);
     const char *name = carm_sym_name(sym, NULL);
 
     if (V_IS_FIX(r)) {
@@ -589,6 +602,18 @@ VALUE carm_rt_send1(VALUE r, VALUE sym, VALUE x) {
 }
 
 VALUE carm_rt_send2(VALUE r, VALUE sym, VALUE x, VALUE y) {
+    if (V_TYPE(r) == T_OBJECT) {
+        VALUE args[2];
+        args[0] = x;
+        args[1] = y;
+        return carm_rt_sendv(r, sym, 2, args);
+    }
+    if (V_TYPE(r) == T_CLASS) {
+        VALUE args[2];
+        args[0] = x;
+        args[1] = y;
+        return carm_rt_sendv(r, sym, 2, args);
+    }
     const char *name = carm_sym_name(sym, NULL);
     carm_str *s = carm_str_of(r);
     if (s) {

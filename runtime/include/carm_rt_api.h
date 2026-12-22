@@ -78,4 +78,26 @@ VALUE carm_rt_sort_by(VALUE elems, VALUE keys);
 VALUE carm_rt_minmax_by(VALUE elems, VALUE keys, int64_t want_max);
 VALUE carm_rt_group_by(VALUE elems, VALUE keys);
 
+
+/* classes and objects */
+VALUE carm_rt_class_open(VALUE name, VALUE super);
+VALUE carm_rt_def_method(VALUE cls, VALUE name, void *fn, int64_t min_args, int64_t max_args);
+VALUE carm_rt_def_smethod(VALUE cls, VALUE name, void *fn, int64_t min_args, int64_t max_args);
+VALUE carm_rt_attr(VALUE cls, VALUE name, int64_t kind, int64_t ivar);
+VALUE carm_rt_ivar_get(VALUE self, int64_t id);
+VALUE carm_rt_ivar_set(VALUE self, int64_t id, VALUE v);
+VALUE carm_rt_const_get(VALUE name);
+VALUE carm_rt_const_set(VALUE name, VALUE v);
+VALUE carm_rt_new(VALUE cls, int64_t argc, VALUE *argv);
+VALUE carm_rt_sendv(VALUE recv, VALUE name, int64_t argc, VALUE *argv);
+VALUE carm_rt_super(VALUE owner, VALUE self, VALUE name, int64_t argc, VALUE *argv);
+VALUE carm_rt_is_a_class(VALUE v, VALUE cls);
+VALUE carm_rt_class_of(VALUE v);
+VALUE carm_om_to_s(VALUE v);
+void carm_om_inspect_into(VALUE out, VALUE v);
+int carm_om_user_eq(VALUE a, VALUE b, int *result);
+int carm_om_user_cmp(VALUE a, VALUE b, int *result);
+int carm_om_respond(VALUE v, const char *name);
+VALUE carm_om_call(VALUE v, const char *name, int64_t argc, VALUE *argv);
+
 #endif
