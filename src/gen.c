@@ -29,10 +29,10 @@ typedef struct {
 typedef struct { int kind; /* 0 value, 1 constant true, 2 constant false */ char name[48]; } cond_t;
 
 #define MAXV 1024
-#define MAXFN 256
+#define MAXFN 1024
 #define MAXLOOP 32
 
-typedef struct { char name[64]; ty_t ty; int scope; } var_t;
+typedef struct { char name[64]; ty_t ty; int scope; int size; } var_t;
 /* kind 1: the loop is an iterator whose block must produce a value (map/select/inject): break/next are not supported */
 typedef struct { char brk[24], nxt[24]; int brk_used, nxt_used, kind; } loop_t;
 
@@ -62,7 +62,7 @@ typedef struct {
 /* One compiled instance of a method for a given tuple of argument types. */
 typedef struct fn {
     char name[64];
-    char ir[160];
+    char ir[240];
     deft_t *tmpl;
     ty_t argty[MAXPARAM];
     int nparams;
@@ -72,6 +72,9 @@ typedef struct fn {
     int ret_assumed;
     int ret_widen; /* the results are dynamic values (the returned types differ) */
     int is_main;
+    int has_self;  /* a method of a user-defined class: (self, args...) as dynamic values */
+    int singleton; /* a class-level method (def self.x) */
+    char owner[64];
     buf_t body;
     var_t vars[MAXV];
     unsigned char defd[MAXV];
@@ -85,6 +88,15 @@ typedef struct fn {
     int ninl, cur_inl; /* cur_inl: 1 + index of the inline context whose method body is being compiled, 0 if none */
     int loop_floor;    /* break/next may only target loops above this index */
 } fn_t;
+
+/* user-defined classes (known before code generation so that calls can be resolved) */
+typedef struct {
+    char name[64];
+    char super[64];
+    char meths[96][64]; int nmeths;   /* instance methods, attribute readers and writers */
+    char smeths[32][64]; int nsmeths; /* class-level methods */
+    char consts[16][64]; int nconsts;
+} cls_t;
 
 typedef struct {
     const pm_parser_t *parser;
@@ -100,6 +112,12 @@ typedef struct {
     int n_ret_any;
     const pm_node_t *case_any[16]; /* case expressions whose branches have different types: results are dynamic values */
     int n_case_any;
+    cls_t *classes[32];
+    int nclasses;
+    char ivars[256][64];
+    int nivars;
+    fn_t *mfns[512]; /* compiled methods of user-defined classes */
+    int nmfns;
     fn_t *cur;
     buf_t funcs; /* finished function definitions */
     buf_t data;  /* string globals */
@@ -244,6 +262,7 @@ static int var_add(fn_t *f, const char *name, ty_t ty) {
     snprintf(f->vars[f->nvars].name, sizeof f->vars[0].name, "%s", name);
     f->vars[f->nvars].ty = ty;
     f->vars[f->nvars].scope = f->chain[f->nchain - 1];
+    f->vars[f->nvars].size = 8;
     f->defd[f->nvars] = 0;
     return f->nvars++;
 }
@@ -274,7 +293,77 @@ static deft_t *def_find(gen_t *g, const char *name) {
     return NULL;
 }
 
+static cls_t *cls_find(gen_t *g, const char *name) {
+    for (int i = 0; i < g->nclasses; i++) if (strcmp(g->classes[i]->name, name) == 0) return g->classes[i];
+    return NULL;
+}
+
+static cls_t *cls_get(gen_t *g, const char *name) {
+    cls_t *c = cls_find(g, name);
+    if (c) return c;
+    if (g->nclasses >= 32) return NULL;
+    c = calloc(1, sizeof *c);
+    if (!c) { fprintf(stderr, "carm: out of memory\n"); exit(1); }
+    snprintf(c->name, sizeof c->name, "%s", name);
+    g->classes[g->nclasses++] = c;
+    return c;
+}
+
+static int name_in(char (*list)[64], int n, const char *name) {
+    for (int i = 0; i < n; i++) if (strcmp(list[i], name) == 0) return 1;
+    return 0;
+}
+
+static void cls_add_method(cls_t *c, const char *name, int singleton) {
+    if (singleton) {
+        if (!name_in(c->smeths, c->nsmeths, name) && c->nsmeths < 32) snprintf(c->smeths[c->nsmeths++], 64, "%s", name);
+    } else {
+        if (!name_in(c->meths, c->nmeths, name) && c->nmeths < 96) snprintf(c->meths[c->nmeths++], 64, "%s", name);
+    }
+}
+
+/* is the method defined in the class or one of its ancestors? */
+static int cls_has_method(gen_t *g, const char *cname, const char *mname, int singleton) {
+    for (int depth = 0; depth < 16 && cname[0]; depth++) {
+        cls_t *c = cls_find(g, cname);
+        if (!c) return 0;
+        if (singleton ? name_in(c->smeths, c->nsmeths, mname) : name_in(c->meths, c->nmeths, mname)) return 1;
+        cname = c->super;
+    }
+    return 0;
+}
+
+/* the class that defines a constant, looked up from a class outwards through its ancestors */
+static cls_t *cls_const_owner(gen_t *g, const char *cname, const char *constant) {
+    for (int depth = 0; depth < 16 && cname[0]; depth++) {
+        cls_t *c = cls_find(g, cname);
+        if (!c) return NULL;
+        if (name_in(c->consts, c->nconsts, constant)) return c;
+        cname = c->super;
+    }
+    return NULL;
+}
+
+static int ivar_id(gen_t *g, const char *name) {
+    for (int i = 0; i < g->nivars; i++) if (strcmp(g->ivars[i], name) == 0) return i;
+    if (g->nivars >= 256) return 255;
+    snprintf(g->ivars[g->nivars], 64, "%s", name);
+    return g->nivars++;
+}
+
+static void mangle(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    for (; *in && n + 5 < cap; in++) {
+        unsigned char ch = (unsigned char)*in;
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+        if (ok) out[n++] = (char)ch;
+        else n += (size_t)snprintf(out + n, cap - n, "_x%02x", ch);
+    }
+    out[n] = 0;
+}
+
 static val_t gen_expr(gen_t *g, const pm_node_t *n, int want);
+static val_t gen_class_def(gen_t *g, const pm_node_t *n);
 static val_t gen_index_write(gen_t *g, const pm_node_t *n);
 static val_t gen_case(gen_t *g, const pm_node_t *n, int want);
 static val_t gen_stmts(gen_t *g, const pm_statements_node_t *st, int want);
@@ -1210,6 +1299,394 @@ static val_t gen_block_call(gen_t *g, const pm_node_t *n) {
     return gen_iter(g, n, blk, kind, &src, init);
 }
 
+/* ---------- classes ---------- */
+
+/* an array of dynamic values on the stack; returns the SSA name of its address */
+static val_t argv_array(gen_t *g, int n, char (*vals)[48]) {
+    fn_t *f = g->cur;
+    char name[32];
+    snprintf(name, sizeof name, ".argv%d", lbl(g));
+    int slot = var_add(f, name, TY_ANY);
+    if (slot < 0) return fail_msg(g, "too many local variables");
+    f->vars[slot].size = 8 * (n > 0 ? n : 1);
+    f->defd[slot] = 1;
+    int p = tmp(g);
+    E(g, "  %%t%d = slotaddr %d\n", p, slot);
+    for (int i = 0; i < n; i++) {
+        if (i == 0) {
+            E(g, "  store.i64 %%t%d, %s\n", p, vals[i]);
+        } else {
+            int q = tmp(g);
+            E(g, "  %%t%d = ptradd %%t%d, %d\n  store.i64 %%t%d, %s\n", q, p, 8 * i, q, vals[i]);
+        }
+    }
+    return mkval(TY_NIL, "%%t%d", p);
+}
+
+static val_t self_value(gen_t *g, const pm_node_t *at) {
+    fn_t *f = g->cur;
+    int slot = var_find(f, "self");
+    if (slot < 0) return fail_at(g, at, "self / instance variables are only available inside methods of a class (unsupported here)");
+    return load_var(g, slot, TY_ANY);
+}
+
+static val_t const_value(gen_t *g, const char *key) {
+    val_t sym = sym_value(g, key, strlen(key));
+    return rt_call(g, TY_ANY, "carm_rt_const_get", sym.name);
+}
+
+/* name of a constant as seen from the current code: constants of the enclosing class (and its ancestors) first */
+static void const_key(gen_t *g, const char *name, char *out, size_t cap) {
+    fn_t *f = g->cur;
+    if (f->has_self) {
+        cls_t *owner = cls_const_owner(g, f->owner, name);
+        if (owner) { snprintf(out, cap, "%s::%s", owner->name, name); return; }
+    }
+    snprintf(out, cap, "%s", name);
+}
+
+static void bind_method_params(gen_t *g, fn_t *f) {
+    const pm_def_node_t *d = f->def;
+    const pm_parameters_node_t *ps = d->parameters;
+    int nreq = ps ? (int)ps->requireds.size : 0, nopt = ps ? (int)ps->optionals.size : 0;
+    bind_var(g, "self", mkval(TY_ANY, "%%a0"));
+    for (int i = 0; i < nreq && !g->failed; i++) {
+        char pname[64], incoming[16];
+        text_of(g, ps->requireds.nodes[i]->location, pname, sizeof pname);
+        snprintf(incoming, sizeof incoming, "%%a%d", i + 1);
+        bind_var(g, pname, mkval(TY_ANY, "%s", incoming));
+    }
+    int slots[8];
+    for (int j = 0; j < nopt && !g->failed; j++) {
+        const pm_optional_parameter_node_t *op = (const pm_optional_parameter_node_t *)ps->optionals.nodes[j];
+        char pname[64], incoming[16];
+        text_of(g, op->name_loc, pname, sizeof pname);
+        snprintf(incoming, sizeof incoming, "%%a%d", nreq + 1 + j);
+        slots[j] = bind_var(g, pname, mkval(TY_ANY, "%s", incoming));
+    }
+    /* a missing optional argument arrives as the "undefined" marker: compute its default value */
+    for (int j = 0; j < nopt && !g->failed; j++) {
+        const pm_optional_parameter_node_t *op = (const pm_optional_parameter_node_t *)ps->optionals.nodes[j];
+        val_t cur = load_var(g, slots[j], TY_ANY);
+        int id = lbl(g), c = tmp(g);
+        E(g, "  %%t%d = eq.i64 %s, 24\n  brif %%t%d, Od%d(), Oe%d()\nOd%d():\n", c, cur.name, c, id, id, id);
+        val_t dv = gen_expr(g, op->value, 1);
+        if (g->failed) return;
+        dv = box_val(g, dv);
+        store_var(g, slots[j], dv);
+        E(g, "  br Oe%d()\nOe%d():\n", id, id);
+    }
+}
+
+/* finds or compiles the function for a method of a user-defined class */
+static fn_t *method_get(gen_t *g, cls_t *ci, const char *mname, int singleton, const pm_def_node_t *d) {
+    for (int i = 0; i < g->nmfns; i++) {
+        fn_t *m = g->mfns[i];
+        if (m->def == d) return m;
+    }
+    if (g->nfns >= MAXFN || g->nmfns >= 512) { fail_msg(g, "too many methods"); return NULL; }
+    const pm_parameters_node_t *ps = d->parameters;
+    int nreq = ps ? (int)ps->requireds.size : 0, nopt = ps ? (int)ps->optionals.size : 0;
+    fn_t *f = calloc(1, sizeof *f);
+    if (!f) { fprintf(stderr, "carm: out of memory\n"); exit(1); }
+    snprintf(f->name, sizeof f->name, "%s", mname);
+    char mg[96];
+    mangle(mname, mg, sizeof mg);
+    snprintf(f->ir, sizeof f->ir, "c%s_%s_%s", singleton ? "s" : "", ci->name, mg);
+    f->def = d;
+    f->has_self = 1;
+    f->singleton = singleton;
+    snprintf(f->owner, sizeof f->owner, "%s", ci->name);
+    f->nchain = 1;
+    f->nparams = 1 + nreq + nopt;
+    for (int i = 0; i < f->nparams && i < MAXPARAM; i++) f->argty[i] = TY_ANY;
+    f->ret_widen = 1;
+    g->fns[g->nfns++] = f;
+    g->mfns[g->nmfns++] = f;
+    compile_fn(g, f);
+    return f;
+}
+
+static int gen_method_def(gen_t *g, cls_t *ci, val_t cls, const pm_def_node_t *d) {
+    char name[64];
+    text_of(g, d->name_loc, name, sizeof name);
+    int singleton = d->receiver != NULL;
+    fn_t *mf = method_get(g, ci, name, singleton, d);
+    if (!mf || g->failed) return 0;
+    const pm_parameters_node_t *ps = d->parameters;
+    int nreq = ps ? (int)ps->requireds.size : 0, nopt = ps ? (int)ps->optionals.size : 0;
+    int p = tmp(g);
+    E(g, "  %%t%d = globaladdr @m_%s\n", p, mf->ir);
+    val_t sym = sym_value(g, name, strlen(name));
+    char args[200];
+    snprintf(args, sizeof args, "%s, %s, %%t%d, %d, %d", cls.name, sym.name, p, nreq, nreq + nopt);
+    rt_call(g, TY_ANY, singleton ? "carm_rt_def_smethod" : "carm_rt_def_method", args);
+    return 1;
+}
+
+static val_t gen_class_def(gen_t *g, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    if (!f->is_main || f->cur_inl != 0 || f->nchain != 1) return unsupported(g, n, "class definition inside a method or block");
+    const pm_class_node_t *cn = (const pm_class_node_t *)n;
+    char name[64], supname[64] = "";
+    text_of(g, cn->constant_path->location, name, sizeof name);
+    cls_t *ci = cls_find(g, name);
+    if (!ci) return fail_msg(g, "internal error: class was not registered");
+    val_t nm = sym_value(g, name, strlen(name));
+    char supb[48] = "8";
+    if (cn->superclass) {
+        text_of(g, cn->superclass->location, supname, sizeof supname);
+        val_t sv = const_value(g, supname);
+        snprintf(supb, sizeof supb, "%s", sv.name);
+    }
+    char args[110];
+    snprintf(args, sizeof args, "%s, %s", nm.name, supb);
+    val_t cls = rt_call(g, TY_ANY, "carm_rt_class_open", args);
+    if (!cn->body) return nil_val();
+    const pm_statements_node_t *st = (const pm_statements_node_t *)cn->body;
+    for (uint32_t i = 0; i < st->body.size && !g->failed; i++) {
+        const pm_node_t *s = st->body.nodes[i];
+        if (s->type == PM_DEF_NODE) {
+            gen_method_def(g, ci, cls, (const pm_def_node_t *)s);
+        } else if (s->type == PM_CALL_NODE && !((const pm_call_node_t *)s)->receiver) {
+            const pm_call_node_t *cc = (const pm_call_node_t *)s;
+            char mn[32];
+            text_of(g, cc->message_loc, mn, sizeof mn);
+            int reader = strcmp(mn, "attr_reader") == 0 || strcmp(mn, "attr_accessor") == 0;
+            int writer = strcmp(mn, "attr_writer") == 0 || strcmp(mn, "attr_accessor") == 0;
+            if (reader || writer) {
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size && !g->failed; k++) {
+                    const pm_symbol_node_t *sy = (const pm_symbol_node_t *)cc->arguments->arguments.nodes[k];
+                    char an[64], iv[66], wn[66];
+                    snprintf(an, sizeof an, "%.*s", (int)pm_string_length(&sy->unescaped), (const char *)pm_string_source(&sy->unescaped));
+                    snprintf(iv, sizeof iv, "@%s", an);
+                    snprintf(wn, sizeof wn, "%s=", an);
+                    int id = ivar_id(g, iv);
+                    if (reader) {
+                        val_t sv = sym_value(g, an, strlen(an));
+                        snprintf(args, sizeof args, "%s, %s, 2, %d", cls.name, sv.name, id);
+                        rt_call(g, TY_ANY, "carm_rt_attr", args);
+                    }
+                    if (writer) {
+                        val_t sv = sym_value(g, wn, strlen(wn));
+                        snprintf(args, sizeof args, "%s, %s, 3, %d", cls.name, sv.name, id);
+                        rt_call(g, TY_ANY, "carm_rt_attr", args);
+                    }
+                }
+            } else if (strcmp(mn, "private") == 0 || strcmp(mn, "public") == 0 || strcmp(mn, "protected") == 0) {
+                /* visibility is not enforced; `private def x ... end` still defines the method */
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size && !g->failed; k++) {
+                    const pm_node_t *a = cc->arguments->arguments.nodes[k];
+                    if (a->type == PM_DEF_NODE) gen_method_def(g, ci, cls, (const pm_def_node_t *)a);
+                }
+            } else {
+                gen_expr(g, s, 0);
+            }
+        } else if (s->type == PM_CONSTANT_WRITE_NODE) {
+            const pm_constant_write_node_t *cw = (const pm_constant_write_node_t *)s;
+            char cname[64], key[140];
+            text_of(g, cw->name_loc, cname, sizeof cname);
+            snprintf(key, sizeof key, "%s::%s", name, cname);
+            val_t v = gen_expr(g, cw->value, 1);
+            if (g->failed) break;
+            char vb[48], a2[110];
+            to_any(g, v, vb, sizeof vb);
+            val_t ks = sym_value(g, key, strlen(key));
+            snprintf(a2, sizeof a2, "%s, %s", ks.name, vb);
+            rt_call(g, TY_ANY, "carm_rt_const_set", a2);
+        } else {
+            gen_expr(g, s, 0);
+        }
+    }
+    return nil_val();
+}
+
+/* @x, @x = v, @x += v, @x ||= v */
+static val_t ivar_get(gen_t *g, const pm_node_t *at, const char *name) {
+    val_t self = self_value(g, at);
+    if (g->failed) return self;
+    char args[110];
+    snprintf(args, sizeof args, "%s, %d", self.name, ivar_id(g, name));
+    return rt_call(g, TY_ANY, "carm_rt_ivar_get", args);
+}
+
+static val_t ivar_set(gen_t *g, const pm_node_t *at, const char *name, val_t v) {
+    val_t self = self_value(g, at);
+    if (g->failed) return self;
+    char vb[48], args[170];
+    to_any(g, v, vb, sizeof vb);
+    snprintf(args, sizeof args, "%s, %d, %s", self.name, ivar_id(g, name), vb);
+    return rt_call(g, TY_ANY, "carm_rt_ivar_set", args);
+}
+
+static int op_index(const char *op) {
+    static const char *names[] = { "+", "-", "*", "/", "%", NULL };
+    for (int i = 0; names[i]; i++) if (strcmp(op, names[i]) == 0) return i;
+    return -1;
+}
+
+static val_t gen_binop(gen_t *g, const pm_node_t *n, int k, val_t a, val_t b);
+
+/* r.name(args) with already boxed arguments */
+static val_t send_boxed(gen_t *g, const char *rb, const char *name, int argc, char (*ab)[48]) {
+    val_t nm = sym_value(g, name, strlen(name));
+    char args[260];
+    if (argc == 0) snprintf(args, sizeof args, "%s, %s", rb, nm.name);
+    else if (argc == 1) snprintf(args, sizeof args, "%s, %s, %s", rb, nm.name, ab[0]);
+    else snprintf(args, sizeof args, "%s, %s, %s, %s", rb, nm.name, ab[0], ab[1]);
+    return rt_call(g, TY_ANY, argc == 0 ? "carm_rt_send0" : argc == 1 ? "carm_rt_send1" : "carm_rt_send2", args);
+}
+
+/* super / super(args) */
+static val_t gen_super(gen_t *g, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    if (!f->has_self) return unsupported(g, n, "super outside a method of a class");
+    if (n->type == PM_SUPER_NODE ? ((const pm_super_node_t *)n)->block != NULL : ((const pm_forwarding_super_node_t *)n)->block != NULL)
+        return unsupported(g, n, "super with a block");
+    val_t self = self_value(g, n);
+    if (g->failed) return self;
+    char vals[8][48];
+    int argc = 0;
+    if (n->type == PM_SUPER_NODE) {
+        const pm_arguments_node_t *a = ((const pm_super_node_t *)n)->arguments;
+        for (uint32_t i = 0; a && i < a->arguments.size; i++) {
+            if (argc >= 8) return unsupported(g, n, "super with more than 8 arguments");
+            val_t v = gen_expr(g, a->arguments.nodes[i], 1);
+            if (g->failed) return v;
+            if (!HAS_VALUE(v.ty) && v.ty != TY_NIL) return fail_at(g, n, "unsupported argument");
+            to_any(g, v, vals[argc++], 48);
+        }
+    } else {
+        /* bare `super` passes the method's own parameters along */
+        const pm_parameters_node_t *ps = f->def->parameters;
+        uint32_t nreq = ps ? ps->requireds.size : 0, nopt = ps ? ps->optionals.size : 0;
+        for (uint32_t i = 0; i < nreq + nopt; i++) {
+            char pname[64];
+            if (i < nreq) text_of(g, ps->requireds.nodes[i]->location, pname, sizeof pname);
+            else text_of(g, ((const pm_optional_parameter_node_t *)ps->optionals.nodes[i - nreq])->name_loc, pname, sizeof pname);
+            int slot = var_find(f, pname);
+            if (slot < 0) return fail_at(g, n, "super: parameter not found");
+            val_t pv = load_var(g, slot, f->vars[slot].ty);
+            to_any(g, pv, vals[argc++], 48);
+        }
+    }
+    val_t owner = const_value(g, f->owner);
+    val_t mname = sym_value(g, f->name, strlen(f->name));
+    val_t av = argv_array(g, argc, vals);
+    char args[320];
+    snprintf(args, sizeof args, "%s, %s, %s, %d, %s", owner.name, self.name, mname.name, argc, av.name);
+    return rt_call(g, TY_ANY, "carm_rt_super", args);
+}
+
+/* recv.attr += v, recv.attr ||= v */
+static val_t gen_call_op_write(gen_t *g, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    int is_or = n->type == PM_CALL_OR_WRITE_NODE;
+    const pm_node_t *recv, *value;
+    pm_location_t mloc;
+    char op[16] = "";
+    if (is_or) {
+        const pm_call_or_write_node_t *w = (const pm_call_or_write_node_t *)n;
+        recv = w->receiver; value = w->value; mloc = w->message_loc;
+    } else {
+        const pm_call_operator_write_node_t *w = (const pm_call_operator_write_node_t *)n;
+        recv = w->receiver; value = w->value; mloc = w->message_loc;
+        text_of(g, w->binary_operator_loc, op, sizeof op);
+        size_t l = strlen(op);
+        if (l > 0 && op[l - 1] == '=') op[l - 1] = 0;
+    }
+    if (!recv) return unsupported(g, n, "attribute assignment without a receiver");
+    char name[64], setter[66];
+    text_of(g, mloc, name, sizeof name);
+    snprintf(setter, sizeof setter, "%s=", name);
+    val_t r = gen_expr(g, recv, 1);
+    if (g->failed) return r;
+    char rb[48], ab[2][48];
+    to_any(g, r, rb, sizeof rb);
+    val_t cur = send_boxed(g, rb, name, 0, ab);
+    if (!is_or) {
+        int k = op_index(op);
+        if (k < 0) return unsupported(g, n, "compound assignment operator");
+        val_t rhs = gen_expr(g, value, 1);
+        if (g->failed) return rhs;
+        val_t res = gen_binop(g, n, k, cur, rhs);
+        if (g->failed) return res;
+        to_any(g, res, ab[0], 48);
+        return send_boxed(g, rb, setter, 1, ab);
+    }
+    cond_t cd = to_cond(g, cur);
+    int id = lbl(g);
+    char ls[24], lj[24];
+    snprintf(ls, sizeof ls, "Ls%d", id);
+    snprintf(lj, sizeof lj, "Lj%d", id);
+    E(g, "  brif %s, %s(%s), %s()\n", cd.name, lj, cur.name, ls);
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    E(g, "%s():\n", ls);
+    val_t nv = gen_expr(g, value, 1);
+    if (g->failed) return nv;
+    to_any(g, nv, ab[0], 48);
+    send_boxed(g, rb, setter, 1, ab);
+    E(g, "  br %s(%s)\n", lj, ab[0]);
+    memcpy(f->defd, d0, sizeof d0);
+    int rr = tmp(g), cp = tmp(g);
+    E(g, "%s(%%t%d: i64):\n  %%t%d = add.i64 %%t%d, 0\n", lj, rr, cp, rr);
+    return mkval(TY_ANY, "%%t%d", cp);
+}
+
+static val_t gen_ivar_or_op_write(gen_t *g, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    if (n->type == PM_INSTANCE_VARIABLE_WRITE_NODE) {
+        const pm_instance_variable_write_node_t *w = (const pm_instance_variable_write_node_t *)n;
+        char name[64];
+        text_of(g, w->name_loc, name, sizeof name);
+        val_t v = gen_expr(g, w->value, 1);
+        if (g->failed) return v;
+        if (!HAS_VALUE(v.ty) && v.ty != TY_NIL) return fail_at(g, n, "unsupported value in assignment");
+        return ivar_set(g, n, name, v);
+    }
+    if (n->type == PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE) {
+        const pm_instance_variable_operator_write_node_t *w = (const pm_instance_variable_operator_write_node_t *)n;
+        char name[64], op[16];
+        text_of(g, w->name_loc, name, sizeof name);
+        text_of(g, w->binary_operator_loc, op, sizeof op);
+        size_t l = strlen(op);
+        if (l > 0 && op[l - 1] == '=') op[l - 1] = 0;
+        int k = op_index(op);
+        if (k < 0) return unsupported(g, n, "compound assignment operator");
+        val_t cur = ivar_get(g, n, name);
+        if (g->failed) return cur;
+        val_t rhs = gen_expr(g, w->value, 1);
+        if (g->failed) return rhs;
+        val_t res = gen_binop(g, n, k, cur, rhs);
+        if (g->failed) return res;
+        return ivar_set(g, n, name, res);
+    }
+    /* @x ||= v */
+    const pm_instance_variable_or_write_node_t *w = (const pm_instance_variable_or_write_node_t *)n;
+    char name[64];
+    text_of(g, w->name_loc, name, sizeof name);
+    val_t cur = ivar_get(g, n, name);
+    if (g->failed) return cur;
+    cond_t cd = to_cond(g, cur);
+    int id = lbl(g);
+    char ls[24], lj[24];
+    snprintf(ls, sizeof ls, "Ls%d", id);
+    snprintf(lj, sizeof lj, "Lj%d", id);
+    E(g, "  brif %s, %s(%s), %s()\n", cd.name, lj, cur.name, ls);
+    unsigned char d0[MAXV];
+    snapshot(f, d0);
+    E(g, "%s():\n", ls);
+    val_t nv = gen_expr(g, w->value, 1);
+    if (g->failed) return nv;
+    val_t stored = ivar_set(g, n, name, nv);
+    E(g, "  br %s(%s)\n", lj, stored.name);
+    memcpy(f->defd, d0, sizeof d0);
+    int rr = tmp(g), cp = tmp(g);
+    E(g, "%s(%%t%d: i64):\n  %%t%d = add.i64 %%t%d, 0\n", lj, rr, cp, rr);
+    return mkval(TY_ANY, "%%t%d", cp);
+}
+
 static const char *OPS[] = { "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "**", NULL };
 static const char *DYN_OP[] = { "carm_rt_add", "carm_rt_sub", "carm_rt_mul", "carm_rt_div", "carm_rt_mod", "carm_rt_eq",
                                 "carm_rt_ne", "carm_rt_lt", "carm_rt_le", "carm_rt_gt", "carm_rt_ge", "carm_rt_pow" };
@@ -1346,11 +1823,14 @@ static val_t range_array(gen_t *g, const pm_node_t *at, const pm_range_node_t *r
     return rt_call(g, TY_ARR, "carm_rt_range_a", args);
 }
 
-/* recv.name(args) for the builtin types: dispatched by name at run time */
+static val_t send_boxed(gen_t *g, const char *rb, const char *name, int argc, char (*ab)[48]);
+static val_t argv_array(gen_t *g, int n, char (*vals)[48]);
+
+/* recv.name(args): dispatched by name at run time */
 static val_t gen_send(gen_t *g, const pm_node_t *n, val_t r, const char *name, const pm_call_node_t *c, uint32_t argc) {
-    if (argc > 2) return unsupported(g, n, "method call with more than two arguments");
+    if (argc > 8) return unsupported(g, n, "method call with more than 8 arguments");
     if (!HAS_VALUE(r.ty) && r.ty != TY_NIL) return fail_at(g, n, "unsupported receiver");
-    char rb[48], ab[2][48];
+    char rb[48], ab[8][48];
     to_any(g, r, rb, sizeof rb);
     for (uint32_t i = 0; i < argc; i++) {
         val_t v = gen_expr(g, c->arguments->arguments.nodes[i], 1);
@@ -1358,12 +1838,12 @@ static val_t gen_send(gen_t *g, const pm_node_t *n, val_t r, const char *name, c
         if (!HAS_VALUE(v.ty) && v.ty != TY_NIL) return fail_at(g, c->arguments->arguments.nodes[i], "unsupported argument");
         to_any(g, v, ab[i], sizeof ab[i]);
     }
+    if (argc <= 2) return send_boxed(g, rb, name, (int)argc, ab);
     val_t nm = sym_value(g, name, strlen(name));
+    val_t av = argv_array(g, (int)argc, ab);
     char args[200];
-    if (argc == 0) snprintf(args, sizeof args, "%s, %s", rb, nm.name);
-    else if (argc == 1) snprintf(args, sizeof args, "%s, %s, %s", rb, nm.name, ab[0]);
-    else snprintf(args, sizeof args, "%s, %s, %s, %s", rb, nm.name, ab[0], ab[1]);
-    return rt_call(g, TY_ANY, argc == 0 ? "carm_rt_send0" : argc == 1 ? "carm_rt_send1" : "carm_rt_send2", args);
+    snprintf(args, sizeof args, "%s, %s, %u, %s", rb, nm.name, argc, av.name);
+    return rt_call(g, TY_ANY, "carm_rt_sendv", args);
 }
 
 static int class_code(const char *cn) {
@@ -1412,7 +1892,14 @@ static val_t when_test(gen_t *g, const pm_node_t *cond, val_t subj, int has_subj
         char cn[32];
         text_of(g, cond->location, cn, sizeof cn);
         int code = class_code(cn);
-        if (code == 0) return unsupported(g, cond, "class in when (user-defined classes are not supported yet)");
+        if (code == 0) {
+            if (!cls_find(g, cn)) return unsupported(g, cond, "class in when (unknown class)");
+            val_t cv = const_value(g, cn);
+            char sb2[48], args2[110];
+            to_any(g, subj, sb2, sizeof sb2);
+            snprintf(args2, sizeof args2, "%s, %s", sb2, cv.name);
+            return bool_of_value(g, rt_call(g, TY_ANY, "carm_rt_is_a_class", args2));
+        }
         char sb[48], args[110];
         to_any(g, subj, sb, sizeof sb);
         snprintf(args, sizeof args, "%s, %d", sb, code);
@@ -1533,6 +2020,10 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
     text_of(g, c->message_loc, name, sizeof name);
     /* for indexing, the message location covers "[...]" rather than the method name */
     if (name[0] == '[') snprintf(name, sizeof name, "%s", (n->flags & PM_CALL_NODE_FLAGS_ATTRIBUTE_WRITE) ? "[]=" : "[]");
+    else if ((n->flags & PM_CALL_NODE_FLAGS_ATTRIBUTE_WRITE) && c->receiver) {
+        size_t nl = strlen(name);
+        if (nl + 2 < sizeof name) { name[nl] = '='; name[nl + 1] = 0; }
+    }
     uint32_t argc = c->arguments ? c->arguments->arguments.size : 0;
     if (c->block) return gen_block_call(g, n);
 
@@ -1550,6 +2041,17 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
             to_any(g, v, op, sizeof op);
             rt_call(g, TY_ANY, "carm_rt_p", op);
             return v;
+        }
+        fn_t *cf = g->cur;
+        /* methods every object / class has: a bare call means self.name */
+        static const char *self_builtins[] = { "new", "name", "class", "to_s", "inspect", "itself", "freeze", "frozen?", "nil?", "is_a?", "kind_of?",
+                                               "respond_to?", "send", "public_send", "instance_of?", "superclass", NULL };
+        int self_builtin = 0;
+        for (int sb = 0; self_builtins[sb]; sb++) if (strcmp(self_builtins[sb], name) == 0) self_builtin = 1;
+        if (cf->has_self && (self_builtin || cls_has_method(g, cf->owner, name, cf->singleton))) {
+            val_t sv = self_value(g, n);
+            if (g->failed) return sv;
+            return gen_send(g, n, sv, name, c, argc);
         }
         if ((n->flags & PM_CALL_NODE_FLAGS_VARIABLE_CALL) && !def_find(g, name)) {
             char msg[160];
@@ -1584,7 +2086,6 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
             snprintf(args, sizeof args, "%s, %s", cb, fb);
             return rt_call(g, TY_ARR, "carm_rt_array_new_n", args);
         }
-        return unsupported(g, n, "method call on a constant (classes are not supported yet)");
     }
 
     val_t r;
@@ -1603,7 +2104,14 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
             char cn[32];
             text_of(g, ca->location, cn, sizeof cn);
             int code = class_code(cn);
-            if (code == 0) return unsupported(g, ca, "class in is_a? (user-defined classes are not supported yet)");
+            if (code == 0) {
+                if (!cls_find(g, cn)) return unsupported(g, ca, "class in is_a? (unknown class)");
+                val_t cv = const_value(g, cn);
+                char rb2[48], args2[110];
+                to_any(g, r, rb2, sizeof rb2);
+                snprintf(args2, sizeof args2, "%s, %s", rb2, cv.name);
+                return bool_of_value(g, rt_call(g, TY_ANY, "carm_rt_is_a_class", args2));
+            }
             char rb[48], args[110];
             to_any(g, r, rb, sizeof rb);
             snprintf(args, sizeof args, "%s, %d", rb, code);
@@ -1644,7 +2152,7 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
             to_any(g, r, op, sizeof op);
             return rt_call(g, TY_STR, name[0] == 't' ? "carm_rt_to_s" : "carm_rt_inspect", op);
         }
-        if ((strcmp(name, "first") == 0 || strcmp(name, "last") == 0) && ref_receiver(r.ty) && r.ty != TY_HASH) {
+        if ((strcmp(name, "first") == 0 || strcmp(name, "last") == 0) && (r.ty == TY_ARR || r.ty == TY_STR)) {
             char args[110];
             snprintf(args, sizeof args, "%s, %s", r.name, name[0] == 'f' ? "1" : "-1"); /* tagged 0 and -1 */
             return rt_call(g, TY_ANY, "carm_rt_index", args);
@@ -1946,6 +2454,56 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
     case PM_INDEX_OR_WRITE_NODE:
         return gen_index_write(g, n);
     case PM_CASE_NODE: return gen_case(g, n, want);
+    case PM_CLASS_NODE: return gen_class_def(g, n);
+    case PM_SELF_NODE: return self_value(g, n);
+    case PM_INSTANCE_VARIABLE_READ_NODE: {
+        char nm[64];
+        text_of(g, n->location, nm, sizeof nm);
+        return ivar_get(g, n, nm);
+    }
+    case PM_INSTANCE_VARIABLE_WRITE_NODE:
+    case PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE:
+    case PM_INSTANCE_VARIABLE_OR_WRITE_NODE:
+        return gen_ivar_or_op_write(g, n);
+    case PM_CALL_OPERATOR_WRITE_NODE:
+    case PM_CALL_OR_WRITE_NODE:
+        return gen_call_op_write(g, n);
+    case PM_SUPER_NODE:
+    case PM_FORWARDING_SUPER_NODE:
+        return gen_super(g, n);
+    case PM_CONSTANT_READ_NODE: {
+        char cn[64], key[140];
+        text_of(g, n->location, cn, sizeof cn);
+        const_key(g, cn, key, sizeof key);
+        return const_value(g, key);
+    }
+    case PM_CONSTANT_PATH_NODE: {
+        const pm_constant_path_node_t *cp = (const pm_constant_path_node_t *)n;
+        char cn[64], key[140];
+        text_of(g, cp->name_loc, cn, sizeof cn);
+        snprintf(key, sizeof key, "%s", cn);
+        if (cp->parent && cp->parent->type == PM_CONSTANT_READ_NODE) {
+            char pn[64];
+            text_of(g, cp->parent->location, pn, sizeof pn);
+            cls_t *owner = cls_const_owner(g, pn, cn);
+            if (owner) snprintf(key, sizeof key, "%s::%s", owner->name, cn);
+        } else if (cp->parent) {
+            return unsupported(g, n, "namespaced constant");
+        }
+        return const_value(g, key);
+    }
+    case PM_CONSTANT_WRITE_NODE: {
+        const pm_constant_write_node_t *cw = (const pm_constant_write_node_t *)n;
+        char cn[64];
+        text_of(g, cw->name_loc, cn, sizeof cn);
+        val_t v = gen_expr(g, cw->value, 1);
+        if (g->failed) return v;
+        char vb[48], a2[110];
+        to_any(g, v, vb, sizeof vb);
+        val_t ks = sym_value(g, cn, strlen(cn));
+        snprintf(a2, sizeof a2, "%s, %s", ks.name, vb);
+        return rt_call(g, TY_ANY, "carm_rt_const_set", a2);
+    }
     case PM_LOCAL_VARIABLE_OR_WRITE_NODE: {
         const pm_local_variable_or_write_node_t *w = (const pm_local_variable_or_write_node_t *)n;
         char name[64];
@@ -2023,7 +2581,8 @@ static void compile_fn_once(gen_t *g, fn_t *f) {
     const pm_def_node_t *d = f->def;
 
     const pm_parameters_node_t *ps = d->parameters;
-    for (int i = 0; i < f->nparams; i++) {
+    if (f->has_self) bind_method_params(g, f);
+    for (int i = 0; !f->has_self && i < f->nparams; i++) {
         const pm_node_t *p = ps->requireds.nodes[i];
         char pname[64];
         text_of(g, p->location, pname, sizeof pname);
@@ -2081,7 +2640,7 @@ static void assemble_fn(gen_t *g, fn_t *f) {
         for (int i = 0; i < f->nparams; i++) buf_printf(&g->funcs, "%si64", i ? ", " : "");
         buf_printf(&g->funcs, ") -> i64 cc=c {\n");
     }
-    for (int i = 0; i < f->nvars; i++) buf_printf(&g->funcs, "  slot %d: size=8 align=8\n", i);
+    for (int i = 0; i < f->nvars; i++) buf_printf(&g->funcs, "  slot %d: size=%d align=8\n", i, f->vars[i].size);
     if (f->is_main && g->needs_rt) {
         buf_printf(&g->funcs, "entry(%%argc: i32, %%argv: ptr):\n  %%rtinit = call @carm_rt_init(%%argv)\n");
     } else {
@@ -2245,7 +2804,10 @@ static void emit_rt_decls(buf_t *out) {
         "carm_rt_send2(i64, i64, i64, i64)", "carm_rt_is_a(i64, i64)", "carm_rt_array_new_n(i64, i64)",
         "carm_rt_pow(i64, i64)", "carm_rt_range_a(i64, i64, i64)", "carm_rt_iter_len(i64)", "carm_rt_iter_at(i64, i64)",
         "carm_rt_splat(i64, i64)", "carm_rt_new_like(i64)", "carm_rt_collect(i64, i64)", "carm_rt_sort_by(i64, i64)",
-        "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", "carm_rt_range_eqq(i64, i64, i64, i64)", NULL
+        "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", "carm_rt_range_eqq(i64, i64, i64, i64)", "carm_rt_class_open(i64, i64)", "carm_rt_def_method(i64, i64, ptr, i64, i64)",
+        "carm_rt_def_smethod(i64, i64, ptr, i64, i64)", "carm_rt_attr(i64, i64, i64, i64)", "carm_rt_ivar_get(i64, i64)",
+        "carm_rt_ivar_set(i64, i64, i64)", "carm_rt_const_get(i64)", "carm_rt_const_set(i64, i64)", "carm_rt_sendv(i64, i64, i64, ptr)",
+        "carm_rt_super(i64, i64, i64, i64, ptr)", "carm_rt_is_a_class(i64, i64)", "carm_rt_class_of(i64)", NULL
     };
     for (int i = 0; DECLS[i]; i++) {
         const char *d = DECLS[i];
@@ -2257,9 +2819,93 @@ static void emit_rt_decls(buf_t *out) {
 
 /* ---------- entry point ---------- */
 
+static int method_ok(gen_t *g, const pm_def_node_t *d, const pm_node_t *at) {
+    const pm_parameters_node_t *ps = d->parameters;
+    if (ps && (ps->rest || ps->posts.size || ps->keywords.size || ps->keyword_rest || ps->block)) {
+        unsupported(g, at, "parameter kind in a method of a class (only required and optional parameters)");
+        return 0;
+    }
+    if (ps && ps->requireds.size + ps->optionals.size > 8) { fail_at(g, at, "too many parameters"); return 0; }
+    for (uint32_t k = 0; ps && k < ps->requireds.size; k++)
+        if (ps->requireds.nodes[k]->type != PM_REQUIRED_PARAMETER_NODE) { unsupported(g, at, "parameter pattern"); return 0; }
+    return 1;
+}
+
+/* records the methods, attributes and constants of a top-level class so that calls can be resolved */
+static int register_class(gen_t *g, const pm_node_t *n) {
+    const pm_class_node_t *cn = (const pm_class_node_t *)n;
+    if (cn->constant_path->type != PM_CONSTANT_READ_NODE) { unsupported(g, n, "namespaced class name"); return 0; }
+    char name[64], sup[64] = "";
+    text_of(g, cn->constant_path->location, name, sizeof name);
+    if (cn->superclass) {
+        if (cn->superclass->type != PM_CONSTANT_READ_NODE) { unsupported(g, n, "superclass expression"); return 0; }
+        text_of(g, cn->superclass->location, sup, sizeof sup);
+    }
+    cls_t *c = cls_get(g, name);
+    if (!c) { fail_at(g, n, "too many classes"); return 0; }
+    if (sup[0]) snprintf(c->super, sizeof c->super, "%s", sup);
+    if (!cn->body) return 1;
+    if (cn->body->type != PM_STATEMENTS_NODE) { unsupported(g, cn->body, "class body (begin/rescue)"); return 0; }
+    const pm_statements_node_t *st = (const pm_statements_node_t *)cn->body;
+    for (uint32_t i = 0; i < st->body.size; i++) {
+        const pm_node_t *s = st->body.nodes[i];
+        if (s->type == PM_DEF_NODE) {
+            const pm_def_node_t *d = (const pm_def_node_t *)s;
+            char mn[64];
+            text_of(g, d->name_loc, mn, sizeof mn);
+            if (d->receiver && d->receiver->type != PM_SELF_NODE) { unsupported(g, s, "singleton method on another object"); return 0; }
+            if (!method_ok(g, d, s)) return 0;
+            cls_add_method(c, mn, d->receiver != NULL);
+        } else if (s->type == PM_CALL_NODE && !((const pm_call_node_t *)s)->receiver) {
+            const pm_call_node_t *cc = (const pm_call_node_t *)s;
+            char mn[32];
+            text_of(g, cc->message_loc, mn, sizeof mn);
+            int reader = strcmp(mn, "attr_reader") == 0 || strcmp(mn, "attr_accessor") == 0;
+            int writer = strcmp(mn, "attr_writer") == 0 || strcmp(mn, "attr_accessor") == 0;
+            if (reader || writer) {
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size; k++) {
+                    const pm_node_t *a = cc->arguments->arguments.nodes[k];
+                    if (a->type != PM_SYMBOL_NODE) { unsupported(g, a, "attribute name (only symbols)"); return 0; }
+                    const pm_symbol_node_t *sy = (const pm_symbol_node_t *)a;
+                    char an[64], iv[66], wn[66];
+                    snprintf(an, sizeof an, "%.*s", (int)pm_string_length(&sy->unescaped), (const char *)pm_string_source(&sy->unescaped));
+                    snprintf(iv, sizeof iv, "@%s", an);
+                    snprintf(wn, sizeof wn, "%s=", an);
+                    ivar_id(g, iv);
+                    if (reader) cls_add_method(c, an, 0);
+                    if (writer) cls_add_method(c, wn, 0);
+                }
+            } else if (strcmp(mn, "private") == 0 || strcmp(mn, "public") == 0 || strcmp(mn, "protected") == 0) {
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size; k++) {
+                    const pm_node_t *a = cc->arguments->arguments.nodes[k];
+                    if (a->type == PM_DEF_NODE) {
+                        const pm_def_node_t *d = (const pm_def_node_t *)a;
+                        char dn[64];
+                        text_of(g, d->name_loc, dn, sizeof dn);
+                        if (!method_ok(g, d, a)) return 0;
+                        cls_add_method(c, dn, 0);
+                    }
+                }
+            } else if (strcmp(mn, "include") == 0 || strcmp(mn, "extend") == 0 || strcmp(mn, "prepend") == 0) {
+                unsupported(g, s, "modules (include / extend) are not supported yet");
+                return 0;
+            }
+        } else if (s->type == PM_CONSTANT_WRITE_NODE) {
+            char cname[64];
+            text_of(g, ((const pm_constant_write_node_t *)s)->name_loc, cname, sizeof cname);
+            if (!name_in(c->consts, c->nconsts, cname) && c->nconsts < 16) snprintf(c->consts[c->nconsts++], 64, "%s", cname);
+        } else if (s->type == PM_CLASS_NODE || s->type == PM_MODULE_NODE) {
+            unsupported(g, s, "nested class / module");
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void free_gen(gen_t *g) {
     for (int i = 0; i < g->nfns; i++) { free(g->fns[i]->body.p); free(g->fns[i]); }
     for (int i = 0; i < g->ndefs; i++) free(g->defs[i]);
+    for (int i = 0; i < g->nclasses; i++) free(g->classes[i]);
     free(g->funcs.p);
     free(g->data.p);
 }
@@ -2297,6 +2943,7 @@ char *carm_compile(const char *path, const uint8_t *source, size_t len, int *nee
         if (st) {
             for (uint32_t i = 0; i < st->body.size && !g.failed; i++) {
                 const pm_node_t *s = st->body.nodes[i];
+                if (s->type == PM_CLASS_NODE) { if (!register_class(&g, s)) break; continue; }
                 if (s->type != PM_DEF_NODE) continue;
                 const pm_def_node_t *d = (const pm_def_node_t *)s;
                 char name[64];
