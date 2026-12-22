@@ -19,6 +19,9 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 - Strings (literals, `#{}` interpolation, `+`, `*`, `<<`, `==`, `<`, `length`, `[]`), Arrays (literals, `[]`, `[]=`, `<<`, `length`, `first`, `last`, nested),
   Symbols (`:name`), Hashes (`{a: 1, "b" => 2}`, `[]`, `[]=`, `Hash.new(0)`, `h[k] += 1`, `h[k] ||= []`), `puts` / `print` / `p`
 - builtin methods called by name on those types (`upcase`, `split`, `join`, `sort`, `include?`, `keys`, `merge`, `fetch`, `to_sym`, `is_a?`, ...), `**`, ranges (`(1..n).to_a`)
+- classes: `class Foo < Bar`, `initialize`, instance variables, `attr_reader` / `attr_writer` / `attr_accessor`, `self`, optional
+  arguments, `super`, class methods (`def self.x`), constants inside classes, operators defined in a class (`+`, `==`, `<=>`, `[]`, ...),
+  `to_s` / `inspect` used by `puts` / `p`, `is_a?`, `.class`, `respond_to?`, `send`
 - `case` / `when` (literals, several values, integer ranges, classes such as `Integer`, `case` without a subject)
 - blocks: `times`, `upto`, `downto`, `each`, `each_with_index`, `map`, `select`, `reject`, `inject`, `loop`, on arrays, hashes and integer ranges
   (`(1..n)`); also `each_with_object`, `sort_by`, `min_by`, `max_by`, `group_by`, `sum`, `count`, `any?`, `all?`, `find`, with closures over the surrounding variables; user methods that `yield` (and `block_given?`)
@@ -26,7 +29,7 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 
 Programs that only use Integers and literal strings need no runtime and link with Raicho alone; the rest link
 the runtime library (see "Linker backends"). Everything unsupported is rejected with a located error rather than
-miscompiled. Known gaps: Integer overflow aborts (no bignum); no classes, exceptions, floats or string formatting yet; `proc` / `lambda` / `&block` are not supported.
+miscompiled. Known gaps: Integer overflow aborts (no bignum); no modules / `include`, exceptions, floats or string formatting yet; a user method that `yield`s can only be called on top-level methods, not on objects; `proc` / `lambda` / `&block` are not supported.
 Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build
