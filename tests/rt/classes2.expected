@@ -1,0 +1,34 @@
+circle: 12
+rect: 15
+rect: 1
+28
+rect circle rect
+rect: 1
+rect
+3
+3
+3
+2
+false
+true
+true
+6
+insufficient
+70
+5
+21
+true
+false
+21
+7
+hello x
+hello y hello y
+Object
+NilClass
+Integer
+String
+Array
+Hash
+Symbol
+Shape
+Circle
