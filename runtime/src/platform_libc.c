@@ -1,7 +1,14 @@
-/* Platform layer for POSIX systems (Linux, macOS): thin wrappers over the C library. */
+/* Platform layer on top of a C library: Linux and macOS (POSIX) and Windows (msvcrt). */
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <io.h>
+#define SYS_WRITE(fd, p, n) _write((int)(fd), (p), (unsigned)(n))
+#else
 #include <unistd.h>
+#define SYS_WRITE(fd, p, n) write((int)(fd), (p), (size_t)(n))
+#endif
 
 #include "carm_rt.h"
 
@@ -10,10 +17,10 @@ static char outbuf[8192];
 static size_t outn;
 static int registered;
 
-static long raw_write(long fd, const char *p, long len) {
-    long done = 0;
+static int64_t raw_write(int64_t fd, const char *p, int64_t len) {
+    int64_t done = 0;
     while (done < len) {
-        ssize_t n = write((int)fd, p + done, (size_t)(len - done));
+        int64_t n = SYS_WRITE(fd, p + done, len - done);
         if (n < 0) return -1;
         done += n;
     }
@@ -21,10 +28,10 @@ static long raw_write(long fd, const char *p, long len) {
 }
 
 static void flush_out(void) {
-    if (outn) { raw_write(1, outbuf, (long)outn); outn = 0; }
+    if (outn) { raw_write(1, outbuf, (int64_t)outn); outn = 0; }
 }
 
-long rt_write(long fd, const void *buf, long len) {
+int64_t rt_write(int64_t fd, const void *buf, int64_t len) {
     if (!registered) { registered = 1; atexit(flush_out); }
     if (fd == 1) {
         if ((size_t)len >= sizeof outbuf) { flush_out(); return raw_write(1, buf, len); }
@@ -37,7 +44,7 @@ long rt_write(long fd, const void *buf, long len) {
     return raw_write(fd, buf, len);
 }
 
-long rt_exit(long code) {
+int64_t rt_exit(int64_t code) {
     flush_out();
     _exit((int)code);
     return 0;

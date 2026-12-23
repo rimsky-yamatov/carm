@@ -9,11 +9,13 @@
 #ifndef CARM_RT_H
 #define CARM_RT_H
 
+#include <stdint.h>
+
 /* Write len bytes to file descriptor fd (1 = stdout, 2 = stderr). Returns the number of
  * bytes written, or -1 on error. */
-long rt_write(long fd, const void *buf, long len);
+int64_t rt_write(int64_t fd, const void *buf, int64_t len);
 
 /* Terminate the process immediately. Does not return. */
-long rt_exit(long code);
+int64_t rt_exit(int64_t code);
 
 #endif
