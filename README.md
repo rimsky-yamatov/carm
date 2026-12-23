@@ -41,7 +41,12 @@ make          # build/carm, build/raicho, build/rcc and build/libcarmrt.a
 make check    # test suite
 ```
 
-Requirements: a C11 compiler and make. Linux x86-64 for now (the executables are static ELF).
+Requirements: a C11 compiler and make to build carm itself. The programs it produces are static ELF files for Linux x86-64
+and need nothing at run time. Building programs needs no C compiler either (`native` / `builtin` linkers).
+
+Windows executables (cross-compiled from Linux): `carm build --target windows prog.rb` writes `prog.exe` (PE32+, console).
+This is experimental: the files are produced and are valid PE images, but they could not be run during development
+(the Wine available in the build container fails on every Windows executable, including Raicho's own samples).
 
 ## Usage
 
@@ -58,7 +63,7 @@ Linker backends (`--linker NAME` or `$CARM_LINKER`):
 |------|--------------|
 | `builtin` | Raicho's own linker: a static executable without a C library. Default for programs that need no runtime. |
 | `cc` | Raicho object + the rcc-built runtime library, linked by the system C compiler (`-static` when possible). |
-| `native` | Reserved for a Raicho/rcc linker that links C libraries itself. Not available yet. |
+| `native` | rcc alone: the runtime (precompiled to Raicho IR) is linked with the program using rcc's own C library. No system C compiler, assembler, linker or libc needed. Linux x86-64. Default for programs that need the runtime. |
 
 ```
 $ cat fib.rb

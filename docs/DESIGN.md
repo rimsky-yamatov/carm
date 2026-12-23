@@ -37,12 +37,16 @@ Ruby の AOT コンパイラ。既存の gem を含めて単一の実行ファ�
 |---------|------|
 | builtin | Raicho 内蔵リンカ(`raicho exe`)。`rt_write` / `rt_exit` は Raicho が提供する。libc なしの静的実行ファイル。 |
 | cc | `raicho cc` の `.o` と、rcc で作った `libcarmrt.a` をシステムの C コンパイラでリンクする(まず `-static`、駄目なら動的)。 |
-| native | 予約。Raicho / rcc が C ライブラリを自力でリンクできるようになったら、この 1 エントリを実装して既定にする。 |
+| native | rcc 単独。ランタイムを IR(`build/rt/*.rchb`)に事前コンパイルしておき、プログラムの IR と一緒に `rcc -frcc-libc` でリンクする。rcc 自前の libc(`build/libc.a`)を使うので、システムの C コンパイラ・アセンブラ・リンカ・libc が要らない。 |
 
-`link_auto` は、ランタイムを必要としないプログラムなら builtin、必要なら native → cc の順に選ぶ。
+`link_auto` は、ランタイムを必要としないプログラムなら builtin、必要なら native → cc の順に選ぶ(`--target windows` のときは native のみ)。
 OS 依存部分は `runtime/src/platform_<os>.c` に分け、`libcarmrt.a` に入れる。現状は POSIX(libc の薄いラッパ)のみ。
 
-### Windows 向けの方針(未実装)
+### Windows 向け(実験的)
+2026-12-22 の rcc で、`--target windows` のクロスビルドが通るようになった(`build/rt-windows/*.rchb`)。Windows の PE では `rt_write` / `rt_exit` を Raicho のリンカが kernel32 で提供するため、プラットフォーム層は使わない。
+PE ファイルが作られること(`file` で PE32+ と確認)までは確認した。実行の検証は、この環境の Wine が Raicho 自身のサンプルでも落ちるため未完了。
+
+### (旧メモ)Windows 向けの方針
 Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを自力で解決するため、cc なしで作れる見込み。
 `platform_win32.c` を kernel32(`VirtualAlloc` / `WriteFile` / `ExitProcess`)で書き、builtin 系で完結させる。
 実機 Windows(または Wine)で検証できてから入れる。ドライバ側(`/proc/self/exe`、`posix_spawn`、`mkdtemp`)も Windows 用の抽象化が要る。
@@ -121,7 +125,7 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
   `native` リンカ(cc に頼らない経路)の実現性が出てきた。
 - 制約: レジスタを多く使う asm は "asm uses too many registers" で拒否される(6 引数の `mmap` が書けない。`brk` での確保は可能)。
   `__attribute__((naked))` は実質効かず、asm 内の `ret` は補助関数から戻るだけになる。`.s` 入力を混ぜるとシステムの cc でのリンクになる。
-- libc なしにするには、`malloc` / `memcpy` / `snprintf` / `qsort` / `setjmp` などをランタイム側で用意する必要がある(未着手)。
+- (追記)その後 rcc に自前の libc が入った(`-frcc-libc`)ため、ランタイムを書き換えずに libc なしで作れるようになり、`native` リンカとして実装した。
 - `__int128` の演算が使えるようになったので、Bignum の実装に使える。
 
 ### Raicho / rcc 側で見つかった問題
