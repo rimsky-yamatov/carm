@@ -9,6 +9,10 @@ typedef struct {
     const char *tmpdir;  /* scratch directory */
     const char *raicho;  /* raicho CLI */
     const char *rt_lib;  /* runtime archive (libcarmrt.a), or NULL */
+    const char *rcc;     /* rcc, or NULL */
+    const char *rt_ir;   /* directory with the runtime as Raicho IR (*.rchb) for the host target, or NULL */
+    const char *rt_ir_win; /* the same for Windows, or NULL */
+    int windows;         /* build a Windows executable (cross-compilation) */
     int needs_runtime;   /* the program uses functions from the runtime library */
     int verbose;
 } link_ctx;

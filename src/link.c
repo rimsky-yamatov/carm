@@ -5,6 +5,7 @@
  *   cc       `raicho cc` object + rcc-built runtime library, linked by the system C compiler.
  *   native   reserved for a Raicho/rcc linker that links C libraries itself (not available yet).
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -71,7 +72,8 @@ static const char *builtin_check(const link_ctx *ctx) {
 }
 
 static int builtin_run(const link_ctx *ctx) {
-    char *argv[] = { (char *)ctx->raicho, "exe", (char *)ctx->ir_path, "-o", (char *)ctx->out, NULL };
+    char *argv[] = { (char *)ctx->raicho, "exe", (char *)ctx->ir_path, "-o", (char *)ctx->out, NULL, NULL, NULL };
+    if (ctx->windows) { argv[5] = "-F"; argv[6] = "pe"; }
     int rc = proc_run(argv, 0);
     if (rc != 0) fprintf(stderr, "carm: backend failed (raicho exit status %d)\n", rc);
     return rc == 0 ? 0 : 1;
@@ -110,22 +112,81 @@ static int cc_run(const link_ctx *ctx) {
     return rc == 0 ? 0 : 1;
 }
 
-/* ---- native (placeholder) ---- */
+/* ---- native: rcc alone (its own C library, assembler and linker) ---- */
+
+static int has_rchb(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        size_t l = strlen(e->d_name);
+        if (l > 5 && strcmp(e->d_name + l - 5, ".rchb") == 0) found = 1;
+    }
+    closedir(d);
+    return found;
+}
+
+/* rcc's libc.a sits next to the rcc binary */
+static int libc_next_to(const char *rcc) {
+    char *slash = strrchr(rcc, '/');
+    if (!slash) return 0;
+    buf_t b = {0};
+    buf_printf(&b, "%.*s/libc.a", (int)(slash - rcc), rcc);
+    int ok = access(b.p, R_OK) == 0;
+    free(b.p);
+    return ok;
+}
 
 static const char *native_check(const link_ctx *ctx) {
-    (void)ctx;
-    return "Raicho/rcc cannot link C libraries themselves yet";
+    if (!ctx->rcc || access(ctx->rcc, X_OK) != 0) return "rcc not found (build it with make, or set CARM_RCC)";
+    if (ctx->windows) {
+        if (!ctx->rt_ir_win || !has_rchb(ctx->rt_ir_win)) return "the runtime for Windows (rt-windows/*.rchb) was not found";
+        return NULL;
+    }
+#if !(defined(__linux__) && defined(__x86_64__))
+    return "the native linker needs an x86-64 Linux host (or --target windows)";
+#else
+    if (!libc_next_to(ctx->rcc)) return "rcc's libc.a was not found next to rcc";
+    if (!ctx->rt_ir || !has_rchb(ctx->rt_ir)) return "the runtime as IR (rt/*.rchb) was not found (run make, or set CARM_RT_IR)";
+    return NULL;
+#endif
 }
 
 static int native_run(const link_ctx *ctx) {
-    (void)ctx;
-    return 1;
+    const char *dir = ctx->windows ? ctx->rt_ir_win : ctx->rt_ir;
+    char *argv[64];
+    int n = 0;
+    argv[n++] = (char *)ctx->rcc;
+    if (ctx->windows) { argv[n++] = "-target"; argv[n++] = "x86_64-windows"; }
+    else argv[n++] = "-frcc-libc";
+    argv[n++] = (char *)ctx->ir_path;
+    char *owned[40];
+    int nowned = 0;
+    DIR *d = opendir(dir);
+    if (!d) { fprintf(stderr, "carm: cannot read %s\n", dir); return 1; }
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        size_t l = strlen(e->d_name);
+        if (l > 5 && strcmp(e->d_name + l - 5, ".rchb") == 0 && n < 60 && nowned < 40) {
+            buf_t b = {0};
+            buf_printf(&b, "%s/%s", dir, e->d_name);
+            owned[nowned++] = b.p;
+            argv[n++] = b.p;
+        }
+    }
+    closedir(d);
+    argv[n++] = "-o";
+    argv[n++] = (char *)ctx->out;
+    argv[n] = NULL;
+    int rc = proc_run(argv, 0);
+    for (int i = 0; i < nowned; i++) free(owned[i]);
+    if (rc != 0) fprintf(stderr, "carm: link failed (rcc exit status %d)\n", rc);
+    return rc == 0 ? 0 : 1;
 }
 
 static const link_backend BACKENDS[] = {
     { "builtin", "Raicho's built-in linker; static executable without a C library", builtin_check, builtin_run },
     { "cc", "Raicho object + runtime library, linked by the system C compiler", cc_check, cc_run },
-    { "native", "Raicho/rcc linking C libraries by themselves (reserved)", native_check, native_run },
+    { "native", "rcc alone: runtime as IR + rcc's own libc, no system C compiler (Linux x86-64; --target windows)", native_check, native_run },
 };
 #define NBACKENDS (sizeof BACKENDS / sizeof BACKENDS[0])
 
@@ -142,7 +203,8 @@ const link_backend *link_auto(const link_ctx *ctx) {
      * path when one exists, then the system C compiler. */
     static const char *plain[] = { "builtin", NULL };
     static const char *with_rt[] = { "native", "cc", NULL };
-    const char *const *order = ctx->needs_runtime ? with_rt : plain;
+    static const char *with_rt_win[] = { "native", NULL };
+    const char *const *order = ctx->needs_runtime ? (ctx->windows ? with_rt_win : with_rt) : plain;
     for (int i = 0; order[i]; i++) {
         const link_backend *b = link_find(order[i]);
         if (b && !b->check(ctx)) return b;

@@ -54,12 +54,12 @@ static void usage(FILE *f) {
     fprintf(f,
         "carm %s - Ruby AOT compiler (Raicho backend)\n"
         "usage:\n"
-        "  carm build [-o OUT] [--linker NAME] FILE.rb   compile to a single executable\n"
+        "  carm build [-o OUT] [--linker NAME] [--target windows] FILE.rb   compile to a single executable\n"
         "  carm run [--linker NAME] FILE.rb              build to a temporary file and run it\n"
         "  carm ir FILE.rb                               print the generated Raicho IR\n"
         "  carm linkers                                  list linker backends\n"
         "  carm --version\n"
-        "environment: CARM_LINKER, CARM_RAICHO, CARM_RUNTIME, CC\n", CARM_VERSION);
+        "environment: CARM_LINKER, CARM_RAICHO, CARM_RCC, CARM_RUNTIME, CARM_RT_IR, CC\n", CARM_VERSION);
 }
 
 int main(int argc, char **argv) {
@@ -71,9 +71,15 @@ int main(int argc, char **argv) {
     char *rt_lib = find_tool("CARM_RUNTIME", "libcarmrt.a", 0);
     const char *linker = getenv("CARM_LINKER");
     if (linker && !*linker) linker = NULL;
+    char *rcc = find_tool("CARM_RCC", "rcc", 0);
+    char *rt_ir = find_tool("CARM_RT_IR", "rt", 0);
+    char *rt_ir_win = find_tool("CARM_RT_IR_WIN", "rt-windows", 0);
     link_ctx ctx = { 0 };
     ctx.raicho = raicho;
     ctx.rt_lib = rt_lib;
+    ctx.rcc = rcc;
+    ctx.rt_ir = rt_ir;
+    ctx.rt_ir_win = rt_ir_win;
 
     if (strcmp(cmd, "linkers") == 0) {
         const link_backend *def = link_auto(&ctx);
@@ -90,6 +96,11 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out = argv[++i];
         else if (strcmp(argv[i], "--linker") == 0 && i + 1 < argc) linker = argv[++i];
+        else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+            const char *t = argv[++i];
+            if (strcmp(t, "windows") == 0) ctx.windows = 1;
+            else if (strcmp(t, "linux") != 0) { fprintf(stderr, "carm: unknown target '%s' (linux or windows)\n", t); return 2; }
+        }
         else if (strcmp(argv[i], "-v") == 0) ctx.verbose = 1;
         else if (!input) input = argv[i];
         else { usage(stderr); return 2; }
@@ -107,11 +118,16 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "ir") == 0) { fputs(ir, stdout); free(ir); return 0; }
 
     const link_backend *be;
+    if (ctx.windows && strcmp(cmd, "run") == 0) { fprintf(stderr, "carm: a Windows executable cannot be run here; use `carm build --target windows`\n"); return 2; }
     if (linker) {
         be = link_find(linker);
         if (!be) { fprintf(stderr, "carm: unknown linker '%s' (see `carm linkers`)\n", linker); return 2; }
         const char *why = be->check(&ctx);
         if (why) { fprintf(stderr, "carm: linker '%s' is not available: %s\n", linker, why); return 1; }
+        if (ctx.windows && strcmp(be->name, "cc") == 0) {
+            fprintf(stderr, "carm: the cc linker cannot build Windows executables; use the native or builtin linker\n");
+            return 1;
+        }
         if (needs_rt && strcmp(be->name, "builtin") == 0) {
             fprintf(stderr, "carm: this program needs the runtime library; use --linker cc\n");
             return 1;
@@ -139,6 +155,7 @@ int main(int argc, char **argv) {
         snprintf(exe, sizeof exe, "%s", input);
         size_t l = strlen(exe);
         if (l > 3 && strcmp(exe + l - 3, ".rb") == 0) exe[l - 3] = 0; else strncat(exe, ".out", sizeof exe - l - 1);
+        if (ctx.windows) strncat(exe, ".exe", sizeof exe - strlen(exe) - 1);
     }
 
     ctx.ir_path = irpath;
@@ -155,5 +172,8 @@ int main(int argc, char **argv) {
     rmdir(dir);
     free(raicho);
     free(rt_lib);
+    free(rcc);
+    free(rt_ir);
+    free(rt_ir_win);
     return ret;
 }
