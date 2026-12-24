@@ -1,0 +1,54 @@
+--- a/src/gen.c
++++ b/src/gen.c
+@@ -42,7 +42,7 @@
+   rch_builder_set_loc(B, (const char *)file_names.d[l.file], (uint32_t)l.line, (uint32_t)l.col);
+ }
+ 
+-static void begin_block(rch_block *b) { BLK = b; B = rch_builder_at(b); cur_loc = (Loc){-1, 0, 0}; }
++static void begin_block(rch_block *b) { BLK = b; B = rch_v1_builder_move(B, b); cur_loc = (Loc){-1, 0, 0}; }
+ static rch_block *new_block(size_t nargs, const rch_type *tys) { return rch_block_new(F, nargs, tys); }
+ static rch_block *new_block0(void) { return new_block(0, NULL); }
+ 
+@@ -1091,6 +1091,7 @@
+   (void)obj_sym(fo);
+   f = rch_func_at(M, (size_t)fo->gidx);
+   F = f;
++  B = NULL;
+   np = abi_params(ft, pt, 250, &nfixed_p);
+   if (ft->variadic) { va_extras(ft, &xg, &xf); for (i = 0; i < (size_t)xg; i++) pt[np++] = RCH_I64; for (i = 0; i < (size_t)xf; i++) pt[np++] = RCH_F64; }
+   { rch_type bt[256]; size_t bi_; for (bi_ = 0; bi_ < np; bi_++) bt[bi_] = (rch_type)(pt[bi_] & 0x0f); entry = rch_block_new(f, np, bt); }
+@@ -1172,6 +1173,7 @@
+   (void)obj_sym(o);
+   f = rch_func_at(M, (size_t)o->gidx);
+   F = f;
++  B = NULL;
+   g = rch_global_new(M, xfmt(".Lasmcode%d", asm_gcount++), (uint64_t)o->asm_len, 1);
+   rch_global_set_attrs(M, g, RCH_VIS_DEFAULT, RCH_LINK_INTERNAL, RCH_DLL_NONE, RCH_GF_CONST);
+   rch_global_set_init(M, g, o->asm_bytes, (uint64_t)o->asm_len);
+--- a/third_party/raicho/src/ir/builder.c
++++ b/third_party/raicho/src/ir/builder.c
+@@ -16,6 +16,14 @@
+   return x;
+ }
+ 
++/* Repositions x (same function) instead of allocating, so a pointer read before the move stays valid. */
++rch_builder *rch_v1_builder_move(rch_builder *x, rch_block *to) {
++  if (!x) return rch_v1_builder_at(to);
++  x->b = to;
++  x->loc = 0;
++  return x;
++}
++
+ static rch_ins blank(unsigned op, unsigned type) {
+   rch_ins i;
+   memset(&i, 0, sizeof i);
+--- a/third_party/raicho/include/raicho.h
++++ b/third_party/raicho/include/raicho.h
+@@ -224,6 +224,7 @@
+ rch_val rch_v1_block_arg(rch_block *b, size_t i);
+ void rch_v1_block_set_label(rch_block *b, const char *label);
+ rch_builder *rch_v1_builder_at(rch_block *b);
++rch_builder *rch_v1_builder_move(rch_builder *x, rch_block *to);
+ /* Debug location for the instructions built next (file NULL clears it). */
+ void rch_v1_builder_set_loc(rch_builder *b, const char *file, uint32_t line, uint32_t col);
+ 

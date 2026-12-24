@@ -44,14 +44,22 @@ vendor/raicho/Makefile:
 	git submodule update --init --recursive vendor/raicho
 
 # rcc (C compiler on the Raicho backend) builds the runtime library.
-$(BUILD)/rcc: vendor/rcc/Makefile
-	$(MAKE) -C vendor/rcc
+# It is built from a patched copy, so the submodule itself stays clean (see patches/).
+RCC_SRC   := $(BUILD)/rcc-src
+RCC_PATCH := patches/rcc-builder-order.patch
+
+$(BUILD)/rcc: vendor/rcc/Makefile $(RCC_PATCH)
+	rm -rf $(RCC_SRC)
 	@mkdir -p $(BUILD)
-	cp vendor/rcc/build/rcc $@
+	cp -R vendor/rcc $(RCC_SRC)
+	rm -rf $(RCC_SRC)/build $(RCC_SRC)/third_party/raicho/build
+	patch -s -p1 -d $(RCC_SRC) < $(RCC_PATCH)
+	$(MAKE) -C $(RCC_SRC)
+	cp $(RCC_SRC)/build/rcc $@
 
 # rcc's own C library (x86-64 Linux), used with -frcc-libc; it has to sit next to the rcc binary
 $(BUILD)/libc.a: $(BUILD)/rcc
-	cp vendor/rcc/build/libc*.a $(BUILD)/
+	cp $(RCC_SRC)/build/libc*.a $(BUILD)/
 
 vendor/rcc/Makefile:
 	git submodule update --init --recursive vendor/rcc

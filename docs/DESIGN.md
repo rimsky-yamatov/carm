@@ -131,11 +131,16 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 ### Raicho / rcc 側で見つかった問題
 - **未定義シンボルの型**(Raicho で修正済み、`83747a1` 以降): ELF オブジェクトが未定義の関数シンボルを `STT_FUNC` で書くと、
   GNU ld が glibc の IFUNC(`memcpy` など)を静的リンクで誤って解決し、実行時に落ちていた。carm で報告し、Raicho 側で `STT_NOTYPE` になった。
-- **rcc を clang でビルドすると `&&` の値式で IR が壊れる**(未修正): rcc を clang でビルドすると、`x = a && b;` や
+- **rcc を clang でビルドすると `&&` の値式で IR が壊れる**(carm 側のパッチで回避): rcc を clang でビルドすると、`x = a && b;` や
   `return a == b && f();` のように `&&` の結果を値として使う式で `generated IR does not verify` になる(gcc でビルドした rcc は正常)。
   macOS など clang が既定の環境にも影響する。ランタイム(`runtime/src`)は当面、`&&` の値式を `if` の入れ子で書いて避けている。
   再現コードは `docs/rcc-clang-repro.c`。実際にこれまで落ちた形は `return a || b || c;` / `int ok = a && b;` / `if (n && !(x && y))` / `!V_IS_HEAP(v)`(`&&` を含むマクロ)など。
   ランタイムを書くときは、真偽値を値として返さず `if` の入れ子にする(CI の clang ジョブで確認される)。
+
+- (追記 2026-12-24)上の clang の問題の原因は、rcc の `gen.c` で `begin_block` がグローバルのビルダ `B` を差し替えることだった。
+  `rch_zext(B, ..., gen_cond(n))` のような呼び出しでは引数の評価順が未規定で、clang は古い `B` を先に読む。
+  `patches/rcc-builder-order.patch` はビルダを作り直さず移動させる修正で、`vendor/rcc` のコピー(`build/rcc-src`)に適用してビルドする。
+  上流の rcc で直ったらパッチは削除する。
 
 ## 既知の制約(M1b-1)
 - Integer は 64bit(動的な値の中では 63bit)。オーバーフローは Bignum にならずエラー終了する。
