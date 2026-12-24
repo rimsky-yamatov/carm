@@ -10,7 +10,15 @@
 static VALUE *const_names, *const_vals;
 static int64_t nconsts, capconsts;
 
+static VALUE pending; /* 0 = no exception in flight */
+static int exc_enabled;
+#define MAXCOLLECT 64
+static VALUE collect[MAXCOLLECT];
+static int ncollect;
+
 void carm_om_roots(void (*mark)(VALUE)) {
+    if (pending) mark(pending);
+    for (int i = 0; i < ncollect; i++) mark(collect[i]);
     for (int64_t i = 0; i < nconsts; i++) mark(const_vals[i]);
 }
 
@@ -62,6 +70,19 @@ static carm_class *new_class(const char *name, int64_t nlen, carm_class *super) 
 
 static carm_class *c_object, *c_integer, *c_string, *c_array, *c_hash, *c_symbol, *c_nil, *c_true, *c_false, *c_class;
 static int builtins_ready;
+static carm_class *c_standard, *c_runtime, *c_zerodiv, *c_type, *c_comparable, *c_enumerable;
+
+#define MSG_IVAR (-1)
+static VALUE exc_initialize(VALUE self, VALUE msg) {
+    if (msg != V_UNDEF) carm_rt_ivar_set(self, MSG_IVAR, msg);
+    return V_NIL;
+}
+static VALUE exc_message(VALUE self) {
+    VALUE m = carm_rt_ivar_get(self, MSG_IVAR);
+    if (m != V_NIL) return m;
+    carm_class *c = carm_obj_of(self)->cls;
+    return carm_rt_str_new(c->name, (int64_t)strlen(c->name));
+}
 
 static carm_class *builtin_class(const char *name, carm_class *super) {
     carm_class *c = new_class(name, (int64_t)strlen(name), super);
@@ -83,6 +104,39 @@ static void ensure_builtins(void) {
     c_true = builtin_class("TrueClass", c_object);
     c_false = builtin_class("FalseClass", c_object);
     c_class = builtin_class("Class", c_object);
+    c_comparable = builtin_class("Comparable", NULL);
+    c_comparable->is_module = 1;
+    c_enumerable = builtin_class("Enumerable", NULL);
+    c_enumerable->is_module = 1;
+    carm_class *c_exception = builtin_class("Exception", c_object);
+    carm_rt_def_method((VALUE)(uintptr_t)c_exception, carm_rt_sym("initialize", 10), (void *)exc_initialize, 0, 1);
+    carm_rt_def_method((VALUE)(uintptr_t)c_exception, carm_rt_sym("message", 7), (void *)exc_message, 0, 0);
+    c_standard = builtin_class("StandardError", c_exception);
+    c_runtime = builtin_class("RuntimeError", c_standard);
+    builtin_class("ArgumentError", c_standard);
+    c_type = builtin_class("TypeError", c_standard);
+    c_zerodiv = builtin_class("ZeroDivisionError", c_standard);
+    builtin_class("NoMethodError", builtin_class("NameError", c_standard));
+}
+
+VALUE carm_rt_module_open(VALUE name) {
+    VALUE existing;
+    if (const_find(name, &existing)) return existing;
+    int64_t n;
+    const char *s = carm_sym_name(name, &n);
+    carm_class *c = new_class(s, n, NULL);
+    c->is_module = 1;
+    carm_rt_const_set(name, (VALUE)(uintptr_t)c);
+    return (VALUE)(uintptr_t)c;
+}
+
+VALUE carm_rt_include(VALUE cls, VALUE mod) {
+    carm_class *c = carm_class_of_v(cls), *m = carm_class_of_v(mod);
+    if (!m || !m->is_module) carm_die("TypeError: wrong argument type (expected Module)");
+    for (int i = 0; i < c->ninc; i++) if (c->inc[i] == m) return cls;
+    if (c->ninc >= 8) carm_die("carm: too many included modules");
+    c->inc[c->ninc++] = m;
+    return cls;
 }
 
 /* the builtin classes exist before the program starts creating its own */
@@ -150,12 +204,42 @@ static carm_method *find_in(carm_method *arr, int64_t n, VALUE name) {
     return NULL;
 }
 
+#define MAXMRO 64
+static void mro_add(carm_class *c, carm_class **out, int *n) {
+    for (int i = 0; i < *n; i++) if (out[i] == c) return;
+    if (*n >= MAXMRO) carm_die("carm: too many ancestors");
+    out[(*n)++] = c;
+    for (int i = c->ninc - 1; i >= 0; i--) mro_add(c->inc[i], out, n);
+}
+
+static int mro_of(carm_class *c, carm_class **out) {
+    int n = 0;
+    for (; c; c = c->super) mro_add(c, out, &n);
+    return n;
+}
+
 static carm_method *find_method(carm_class *c, VALUE name, int singleton) {
-    for (; c; c = c->super) {
-        carm_method *m = singleton ? find_in(c->smethods, c->nsmethods, name) : find_in(c->methods, c->nmethods, name);
+    if (singleton) {
+        for (; c; c = c->super) {
+            carm_method *m = find_in(c->smethods, c->nsmethods, name);
+            if (m) return m;
+        }
+        return NULL;
+    }
+    carm_class *list[MAXMRO];
+    int n = mro_of(c, list);
+    for (int i = 0; i < n; i++) {
+        carm_method *m = find_in(list[i]->methods, list[i]->nmethods, name);
         if (m) return m;
     }
     return NULL;
+}
+
+static int has_ancestor(carm_class *c, carm_class *want) {
+    carm_class *list[MAXMRO];
+    int n = mro_of(c, list);
+    for (int i = 0; i < n; i++) if (list[i] == want) return 1;
+    return 0;
 }
 
 /* ---- objects ---- */
@@ -272,10 +356,7 @@ VALUE carm_rt_is_a_class(VALUE v, VALUE clsv) {
     carm_class *want = carm_class_of_v(clsv);
     if (!want) carm_die("TypeError: class or module required");
     carm_class *c = carm_class_of_v(carm_rt_class_of(v));
-    for (; c; c = c->super) {
-        if (c == want) return V_TRUE;
-    }
-    return V_FALSE;
+    return V_BOOL(has_ancestor(c, want));
 }
 
 static VALUE class_name_value(carm_class *c) { return carm_rt_str_new(c->name, (int64_t)strlen(c->name)); }
@@ -321,11 +402,18 @@ void carm_om_inspect_into(VALUE out, VALUE v) {
     carm_rt_str_cat_bytes(out, x->p, x->len);
 }
 
+int carm_om_user_cmp(VALUE a, VALUE b, int *result);
+
 int carm_om_user_eq(VALUE a, VALUE b, int *result) {
     carm_obj *o = carm_obj_of(a);
     if (!o) return 0;
     carm_method *m = find_method(o->cls, carm_rt_sym("==", 2), 0);
-    if (!m) return 0;
+    if (!m) {
+        int c;
+        if (!has_ancestor(o->cls, c_comparable) || !carm_om_user_cmp(a, b, &c)) return 0;
+        *result = c == 0;
+        return 1;
+    }
     VALUE r = invoke(m, a, 1, &b);
     *result = V_TRUTHY(r) ? 1 : 0;
     return 1;
@@ -337,11 +425,14 @@ int carm_om_user_cmp(VALUE a, VALUE b, int *result) {
     carm_method *m = find_method(o->cls, carm_rt_sym("<=>", 3), 0);
     if (!m) return 0;
     VALUE r = invoke(m, a, 1, &b);
+    if (pending) { *result = 0; return 1; }
     if (!V_IS_FIX(r)) carm_die("ArgumentError: comparison failed");
     int64_t x = V_UNFIX(r);
     *result = x < 0 ? -1 : (x > 0 ? 1 : 0);
     return 1;
 }
+
+static VALUE module_builtin(carm_obj *o, VALUE recv, VALUE name, int64_t argc, VALUE *argv, int *done);
 
 static void no_method_error(VALUE recv, VALUE name) {
     int64_t n;
@@ -411,6 +502,9 @@ VALUE carm_rt_sendv(VALUE recv, VALUE name, int64_t argc, VALUE *argv) {
         if (is_sym(name, "public_send")) {
             if (argc >= 1) return carm_rt_sendv(recv, argv[0], argc - 1, argv + 1);
         }
+        int done;
+        VALUE r = module_builtin(o, recv, name, argc, argv, &done);
+        if (done) return r;
         return object_builtin(recv, name, argc, argv);
     }
     carm_class *c = carm_class_of_v(recv);
@@ -449,7 +543,15 @@ VALUE carm_rt_super(VALUE owner, VALUE self, VALUE name, int64_t argc, VALUE *ar
     carm_class *oc = carm_class_of_v(owner);
     carm_class *start = oc ? oc->super : NULL;
     int singleton = carm_class_of_v(self) != NULL;
-    carm_method *m = start ? find_method(start, name, singleton) : NULL;
+    carm_method *m = NULL;
+    if (singleton) {
+        m = start ? find_method(start, name, 1) : NULL;
+    } else if (carm_obj_of(self)) {
+        carm_class *list[MAXMRO];
+        int n = mro_of(carm_obj_of(self)->cls, list), i = 0;
+        while (i < n && list[i] != oc) i++;
+        for (i++; i < n && !m; i++) m = find_in(list[i]->methods, list[i]->nmethods, name);
+    }
     if (m) return invoke(m, self, argc, argv);
     if (is_sym(name, "initialize")) return V_NIL;
     if (is_sym(name, "respond_to_missing?")) return V_FALSE;
@@ -466,4 +568,103 @@ int carm_om_respond(VALUE v, const char *name) {
 
 VALUE carm_om_call(VALUE v, const char *name, int64_t argc, VALUE *argv) {
     return carm_rt_sendv(v, carm_rt_sym(name, (int64_t)strlen(name)), argc, argv);
+}
+
+/* ---- exceptions: a pending value that compiled code checks after every call ---- */
+
+VALUE carm_rt_exc_enable(void) { exc_enabled = 1; ensure_builtins(); return 0; }
+VALUE carm_rt_pending(void) { return pending != 0; }
+VALUE carm_rt_exc_take(void) { VALUE e = pending; pending = 0; return e; }
+VALUE carm_rt_exc_restore(VALUE e) { if (e) pending = e; return 0; }
+
+static VALUE make_exc(carm_class *c, const char *msg) {
+    VALUE a = carm_rt_str_new(msg, (int64_t)strlen(msg));
+    return carm_rt_new((VALUE)(uintptr_t)c, 1, &a);
+}
+
+VALUE carm_rt_raise(VALUE x, VALUE msg) {
+    ensure_builtins();
+    carm_class *c = carm_class_of_v(x);
+    if (c) {
+        VALUE e = carm_rt_new(x, msg == V_UNDEF ? 0 : 1, &msg);
+        if (!pending) pending = e;
+    } else if (carm_str_of(x)) {
+        pending = carm_rt_new((VALUE)(uintptr_t)c_runtime, 1, &x);
+    } else if (carm_obj_of(x)) {
+        pending = x;
+    } else {
+        pending = make_exc(c_type, "exception class/object expected");
+    }
+    return 0;
+}
+
+VALUE carm_om_zero_div(void) {
+    if (!exc_enabled) carm_die("divided by 0 (ZeroDivisionError)");
+    pending = make_exc(c_zerodiv, "divided by 0");
+    return 0;
+}
+
+/* cls == V_UNDEF: a bare `rescue` */
+VALUE carm_rt_exc_match(VALUE e, VALUE cls) {
+    carm_class *want = cls == V_UNDEF ? c_standard : carm_class_of_v(cls);
+    if (!want) carm_die("TypeError: class or module required for rescue clause");
+    return has_ancestor(carm_obj_of(e)->cls, want);
+}
+
+VALUE carm_rt_uncaught(void) {
+    VALUE e = pending;
+    pending = 0;
+    VALUE m = carm_rt_sendv(e, carm_rt_sym("message", 7), 0, NULL);
+    VALUE out = carm_rt_str_new("", 0);
+    carm_rt_str_cat_value(out, m);
+    carm_rt_str_cat_bytes(out, " (", 2);
+    const char *cn = carm_obj_of(e)->cls->name;
+    carm_rt_str_cat_bytes(out, cn, (int64_t)strlen(cn));
+    carm_rt_str_cat_bytes(out, ")", 1);
+    carm_die(carm_str_of(out)->p);
+}
+
+/* ---- Enumerable: `yield` inside a method of a class hands the value to the collector ---- */
+
+VALUE carm_rt_yield(VALUE v) {
+    if (!ncollect) carm_die("LocalJumpError: no block given (yield)");
+    carm_rt_arr_push(collect[ncollect - 1], v);
+    return V_NIL;
+}
+
+VALUE carm_rt_iter_prep(VALUE v) {
+    carm_obj *o = carm_obj_of(v);
+    if (!o) return v;
+    VALUE each = carm_rt_sym("each", 4);
+    if (!find_method(o->cls, each, 0)) return v;
+    if (ncollect >= MAXCOLLECT) carm_die("SystemStackError: stack level too deep");
+    VALUE arr = carm_rt_arr_new(0);
+    collect[ncollect++] = arr;
+    carm_rt_sendv(v, each, 0, NULL);
+    ncollect--;
+    return arr;
+}
+
+static VALUE module_builtin(carm_obj *o, VALUE recv, VALUE name, int64_t argc, VALUE *argv, int *done) {
+    *done = 1;
+    if (has_ancestor(o->cls, c_comparable)) {
+        if (argc == 2 && is_sym(name, "between?"))
+            return V_BOOL(carm_val_cmp(recv, argv[0]) >= 0 ? carm_val_cmp(recv, argv[1]) <= 0 : 0);
+        if (argc == 2 && is_sym(name, "clamp")) {
+            if (carm_val_cmp(recv, argv[0]) < 0) return argv[0];
+            if (carm_val_cmp(recv, argv[1]) > 0) return argv[1];
+            return recv;
+        }
+        if (argc == 1 && is_sym(name, "==")) {
+            if (recv == argv[0]) return V_TRUE;
+            return V_BOOL(carm_val_cmp(recv, argv[0]) == 0);
+        }
+    }
+    if (has_ancestor(o->cls, c_enumerable)) {
+        VALUE arr = carm_rt_iter_prep(recv);
+        if (argc == 0 && (is_sym(name, "to_a") || is_sym(name, "entries"))) return arr;
+        return carm_rt_sendv(arr, name, argc, argv);
+    }
+    *done = 0;
+    return V_NIL;
 }

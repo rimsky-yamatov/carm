@@ -276,6 +276,8 @@ VALUE carm_rt_le(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) <= 0); }
 VALUE carm_rt_gt(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) > 0); }
 VALUE carm_rt_ge(VALUE a, VALUE b) { return V_BOOL(carm_val_cmp(a, b) >= 0); }
 
+VALUE carm_om_zero_div(void);
+
 static int64_t need_int(VALUE v) {
     if (!V_IS_FIX(v)) carm_die("TypeError: Integer expected");
     return V_UNFIX(v);
@@ -353,7 +355,7 @@ VALUE carm_rt_mul(VALUE a, VALUE b) {
 VALUE carm_rt_div(VALUE a, VALUE b) {
     if (V_TYPE(a) == T_OBJECT) return user_op(a, "/", b);
     int64_t x = need_int(a), y = need_int(b);
-    if (y == 0) carm_die("divided by 0 (ZeroDivisionError)");
+    if (y == 0) return carm_om_zero_div();
     int64_t q = x / y;
     if ((x % y != 0) && ((x ^ y) < 0)) q--;
     return carm_rt_box(q);
@@ -362,7 +364,7 @@ VALUE carm_rt_div(VALUE a, VALUE b) {
 VALUE carm_rt_mod(VALUE a, VALUE b) {
     if (V_TYPE(a) == T_OBJECT) return user_op(a, "%", b);
     int64_t x = need_int(a), y = need_int(b);
-    if (y == 0) carm_die("divided by 0 (ZeroDivisionError)");
+    if (y == 0) return carm_om_zero_div();
     int64_t r = x % y;
     if (r != 0 && ((r ^ y) < 0)) r += y;
     return carm_rt_box(r);

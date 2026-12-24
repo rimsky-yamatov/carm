@@ -1,0 +1,18 @@
+boom
+RuntimeError
+code 7
+7
+3
+rescued: divided by 0
+-1
+got bottom
+ensure 1
+inner ensure
+MyError
+done after 3
+else
+modifier
+re-raised first
+odd 1
+even 2
+odd 3

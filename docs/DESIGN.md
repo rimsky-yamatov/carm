@@ -61,9 +61,10 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
 | 1b-2 | ブロック(`each` / `map` / `times` / `inject` / `loop` など、`yield`) | 完了 |
 | 1b-3 | Symbol、Hash、組み込みメソッドの名前呼び出し、ブロックのイテレータの拡張 | 完了 |
 | 1b-4 | `case` / `when` | 完了 |
-| 1b-5 | Float、例外(`raise` / `rescue`)、文字列の書式、`proc` / `lambda` | 未着手 |
+| 1b-5 | Float、文字列の書式、`proc` / `lambda` | 未着手 |
 | 1b-6 | クラス(継承、`super`、インスタンス変数、`attr_*`、クラスメソッド、演算子の定義) | 完了 |
-| 1b-7 | モジュール(`include` / `Comparable` / `Enumerable`)、`Struct`、ブロックを受け取るメソッドのオブジェクト版、例外、Float | 未着手 |
+| 1b-7 | モジュール(`include` / `Comparable` / `Enumerable`)、例外 | 完了 |
+| 1b-8 | `Struct`、ブロックを受け取るメソッドのオブジェクト版、Float | 未着手 |
 | 2 | 構文の全対応(ruby/spec で検証) | 未着手 |
 | 3 | gem の束ね | 未着手 |
 | 4 | eval、型推論による最適化 | 未着手 |
@@ -142,9 +143,18 @@ Raicho の PE リンカは kernel32 と `dll名!関数名` のインポートを
   `patches/rcc-builder-order.patch` はビルダを作り直さず移動させる修正で、`vendor/rcc` のコピー(`build/rcc-src`)に適用してビルドする。
   上流の rcc で直ったらパッチは削除する。
 
+## 例外とモジュール(M1b-7)
+
+- **例外**: 巻き戻しは「保留中の例外」方式。`raise` は値を置くだけで、例外を使うプログラム(ソースに `raise` / `rescue` / `ensure` がある)では
+  すべての呼び出しの直後に `carm_rt_pending` を検査し、ハンドラか関数の出口 `Lunw` に分岐する。使わないプログラムのコードは変わらない。
+- **限界**: rescue できるのは `raise` と整数のゼロ除算だけ。ほかの実行時エラーは今までどおり終了し、`ensure` も実行されない。
+  ランタイムが比較などでユーザーのメソッドを呼んでいる途中の例外は、そのランタイム処理が終わってから伝わる。
+- **モジュール**: `carm_class` に取り込んだモジュールの配列を持ち、メソッド探索と `super` と `is_a?` は祖先の列をたどる。
+- **Enumerable**: クラスの `each` の中の `yield` は値を収集配列に積む。反復やメソッド呼び出しの前に `each` を最後まで実行して配列にする。
+
 ## 既知の制約(M1b-1)
 - Integer は 64bit(動的な値の中では 63bit)。オーバーフローは Bignum にならずエラー終了する。
-- Float・例外・クラス・`case` / `when`・`proc` / `lambda` / `&block` は未対応。
+- Float・`proc` / `lambda` / `&block` は未対応。
 - `if` の両方の枝の型が食い違う式(値として使う場合)は未対応。
 - 条件分岐の中でしか代入されていない変数を外で読むと(Ruby では nil になる)コンパイルエラーにする。
 - 出力は Linux x86-64 の静的 ELF。

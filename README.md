@@ -25,11 +25,13 @@ An ahead-of-time compiler for Ruby that produces a single, self-contained execut
 - `case` / `when` (literals, several values, integer ranges, classes such as `Integer`, `case` without a subject)
 - blocks: `times`, `upto`, `downto`, `each`, `each_with_index`, `map`, `select`, `reject`, `inject`, `loop`, on arrays, hashes and integer ranges
   (`(1..n)`); also `each_with_object`, `sort_by`, `min_by`, `max_by`, `group_by`, `sum`, `count`, `any?`, `all?`, `find`, with closures over the surrounding variables; user methods that `yield` (and `block_given?`)
+- exceptions: `raise`, `begin` / `rescue` / `else` / `ensure`, `retry`, `rescue` modifiers and `rescue` in a `def`; your own exception classes
+- modules with `include` and `super`; `Comparable`; `Enumerable` for classes that define `each`
 - a garbage collector (non-moving mark & sweep, conservative stack scan) in the C runtime
 
 Programs that only use Integers and literal strings need no runtime and link with Raicho alone; the rest link
 the runtime library (see "Linker backends"). Everything unsupported is rejected with a located error rather than
-miscompiled. Known gaps: Integer overflow aborts (no bignum); no modules / `include`, exceptions, floats or string formatting yet; a user method that `yield`s can only be called on top-level methods, not on objects; `proc` / `lambda` / `&block` are not supported.
+miscompiled. Known gaps: Integer overflow aborts (no bignum); only `raise` and Integer division by zero can be rescued (other runtime errors such as NoMethodError still abort); `return` inside `begin ... ensure` is rejected; in classes, only `each` may `yield`, and `Enumerable` runs `each` to the end first (so an endless `each` does not work); no `extend` / `prepend`, floats or string formatting yet; `proc` / `lambda` / `&block` are not supported.
 Output is checked against the reference Ruby implementation. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build

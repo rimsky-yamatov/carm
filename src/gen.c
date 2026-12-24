@@ -87,6 +87,9 @@ typedef struct fn {
     inl_t inl[MAXINL];
     int ninl, cur_inl; /* cur_inl: 1 + index of the inline context whose method body is being compiled, 0 if none */
     int loop_floor;    /* break/next may only target loops above this index */
+    char handler[24];  /* where a pending exception goes ("" = leave the function) */
+    char retry[24], rescued[48]; /* inside a rescue clause */
+    int ensure_depth, ncheck;
 } fn_t;
 
 /* user-defined classes (known before code generation so that calls can be resolved) */
@@ -96,6 +99,7 @@ typedef struct {
     char meths[96][64]; int nmeths;   /* instance methods, attribute readers and writers */
     char smeths[32][64]; int nsmeths; /* class-level methods */
     char consts[16][64]; int nconsts;
+    char inc[8][64]; int ninc;  /* included modules */
 } cls_t;
 
 typedef struct {
@@ -119,6 +123,7 @@ typedef struct {
     fn_t *mfns[512]; /* compiled methods of user-defined classes */
     int nmfns;
     fn_t *cur;
+    int exc; /* the program raises or rescues: check for a pending exception after calls */
     buf_t funcs; /* finished function definitions */
     buf_t data;  /* string globals */
     int nstr;
@@ -136,11 +141,32 @@ static val_t mkval(ty_t ty, const char *fmt, ...) {
     return v;
 }
 
+static const char *handler_of(const fn_t *f) { return f->handler[0] ? f->handler : "Lunw"; }
+
 static void E(gen_t *g, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    size_t start = g->cur->body.n;
     buf_vprintf(&g->cur->body, fmt, ap);
     va_end(ap);
+    if (!g->exc) return;
+    char *s = strdup(g->cur->body.p + start);
+    if (!s) return;
+    g->cur->body.n = start;
+    g->cur->body.p[start] = 0;
+    for (char *line = s; *line;) {
+        char *end = strchr(line, '\n');
+        size_t n = end ? (size_t)(end - line) + 1 : strlen(line);
+        buf_printf(&g->cur->body, "%.*s", (int)n, line);
+        char *call = strstr(line, "= call @");
+        if (call && call < line + n && strncmp(call + 8, "carm_rt_exc_", 12) != 0) {
+            int k = g->cur->ncheck++;
+            buf_printf(&g->cur->body, "  %%pd%d = call @carm_rt_pending()\n  %%pz%d = ne.i64 %%pd%d, 0\n  brif %%pz%d, %s(), Ck%d()\nCk%d():\n",
+                       k, k, k, k, handler_of(g->cur), k, k);
+        }
+        line += n;
+    }
+    free(s);
 }
 
 static int tmp(gen_t *g) { return g->cur->ntmp++; }
@@ -328,6 +354,8 @@ static int cls_has_method(gen_t *g, const char *cname, const char *mname, int si
         cls_t *c = cls_find(g, cname);
         if (!c) return 0;
         if (singleton ? name_in(c->smeths, c->nsmeths, mname) : name_in(c->meths, c->nmeths, mname)) return 1;
+        for (int i = 0; !singleton && i < c->ninc; i++)
+            if (cls_has_method(g, c->inc[i], mname, 0)) return 1;
         cname = c->super;
     }
     return 0;
@@ -367,6 +395,8 @@ static val_t gen_class_def(gen_t *g, const pm_node_t *n);
 static val_t gen_index_write(gen_t *g, const pm_node_t *n);
 static val_t gen_case(gen_t *g, const pm_node_t *n, int want);
 static val_t gen_stmts(gen_t *g, const pm_statements_node_t *st, int want);
+static val_t gen_begin(gen_t *g, const pm_node_t *n);
+static val_t gen_raise(gen_t *g, const pm_call_node_t *c, const pm_node_t *n);
 static void compile_fn(gen_t *g, fn_t *f);
 
 static val_t arith(gen_t *g, const char *fnname, val_t a, val_t b) {
@@ -512,7 +542,7 @@ static val_t gen_while(gen_t *g, const pm_node_t *pred, const pm_statements_node
     loop_t *lp = &f->loops[f->nloops++];
     snprintf(lp->brk, sizeof lp->brk, "%s", lx);
     snprintf(lp->nxt, sizeof lp->nxt, "%s", lc);
-    lp->brk_used = 0;
+    lp->brk_used = lp->nxt_used = lp->kind = 0;
     gen_stmts(g, body, 0);
     f->nloops--;
     if (!f->dead) E(g, "  br %s()\n", lc);
@@ -867,6 +897,13 @@ static val_t gen_iter(gen_t *g, const pm_node_t *at, const pm_block_node_t *blk,
     snprintf(li, sizeof li, "Ii%d", id);
     snprintf(lx, sizeof lx, "Ix%d", id);
     snprintf(lp, sizeof lp, "Ip%d", id);
+
+    src_t prepared = *src;
+    if (src->generic && src->ty == TY_ANY) {
+        val_t a = rt_call(g, TY_ANY, "carm_rt_iter_prep", src->recv.name);
+        prepared.recv = a;
+        src = &prepared;
+    }
 
     char pn[4][64];
     int np = blk_params(g, blk, pn, 4);
@@ -1427,7 +1464,16 @@ static int gen_method_def(gen_t *g, cls_t *ci, val_t cls, const pm_def_node_t *d
 static val_t gen_class_def(gen_t *g, const pm_node_t *n) {
     fn_t *f = g->cur;
     if (!f->is_main || f->cur_inl != 0 || f->nchain != 1) return unsupported(g, n, "class definition inside a method or block");
+    pm_class_node_t view;
     const pm_class_node_t *cn = (const pm_class_node_t *)n;
+    int is_module = n->type == PM_MODULE_NODE;
+    if (is_module) {
+        const pm_module_node_t *mn = (const pm_module_node_t *)n;
+        memset(&view, 0, sizeof view);
+        view.constant_path = mn->constant_path;
+        view.body = mn->body;
+        cn = &view;
+    }
     char name[64], supname[64] = "";
     text_of(g, cn->constant_path->location, name, sizeof name);
     cls_t *ci = cls_find(g, name);
@@ -1441,7 +1487,7 @@ static val_t gen_class_def(gen_t *g, const pm_node_t *n) {
     }
     char args[110];
     snprintf(args, sizeof args, "%s, %s", nm.name, supb);
-    val_t cls = rt_call(g, TY_ANY, "carm_rt_class_open", args);
+    val_t cls = rt_call(g, TY_ANY, is_module ? "carm_rt_module_open" : "carm_rt_class_open", is_module ? nm.name : args);
     if (!cn->body) return nil_val();
     const pm_statements_node_t *st = (const pm_statements_node_t *)cn->body;
     for (uint32_t i = 0; i < st->body.size && !g->failed; i++) {
@@ -1478,6 +1524,14 @@ static val_t gen_class_def(gen_t *g, const pm_node_t *n) {
                 for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size && !g->failed; k++) {
                     const pm_node_t *a = cc->arguments->arguments.nodes[k];
                     if (a->type == PM_DEF_NODE) gen_method_def(g, ci, cls, (const pm_def_node_t *)a);
+                }
+            } else if (strcmp(mn, "include") == 0) {
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size && !g->failed; k++) {
+                    char in[64];
+                    text_of(g, cc->arguments->arguments.nodes[k]->location, in, sizeof in);
+                    val_t mv = const_value(g, in);
+                    snprintf(args, sizeof args, "%s, %s", cls.name, mv.name);
+                    rt_call(g, TY_ANY, "carm_rt_include", args);
                 }
             } else {
                 gen_expr(g, s, 0);
@@ -2030,6 +2084,7 @@ static val_t gen_call(gen_t *g, const pm_node_t *n) {
     if (!c->receiver) {
         if (strcmp(name, "puts") == 0) return gen_print(g, c, 1);
         if (strcmp(name, "print") == 0) return gen_print(g, c, 0);
+        if (strcmp(name, "raise") == 0) return gen_raise(g, c, n);
         if (strcmp(name, "block_given?") == 0 && argc == 0) {
             fn_t *cf = g->cur;
             return bool_const(g, cf->cur_inl > 0 && cf->inl[cf->cur_inl - 1].blk != NULL);
@@ -2320,6 +2375,7 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
         return nil_val();
     }
     case PM_RETURN_NODE: {
+        if (f->ensure_depth) return unsupported(g, n, "return inside begin ... ensure");
         if (f->is_main && f->cur_inl == 0) return unsupported(g, n, "return at top level");
         const pm_arguments_node_t *a = ((const pm_return_node_t *)n)->arguments;
         val_t v = nil_val();
@@ -2360,6 +2416,29 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
         return nil_val();
     }
     case PM_YIELD_NODE: {
+        if (f->cur_inl == 0 && f->has_self && !f->singleton && strcmp(f->name, "each") == 0) {
+            const pm_arguments_node_t *ea = ((const pm_yield_node_t *)n)->arguments;
+            int na = ea ? (int)ea->arguments.size : 0;
+            if (na > 4) return unsupported(g, n, "yield with more than 4 values");
+            char vals[4][48], one[48] = "8";
+            for (int i = 0; i < na; i++) {
+                val_t v = gen_expr(g, ea->arguments.nodes[i], 1);
+                if (g->failed) return v;
+                to_any(g, v, vals[i], sizeof vals[i]);
+            }
+            if (na == 1) snprintf(one, sizeof one, "%s", vals[0]);
+            else if (na > 1) {
+                val_t arr = rt_call(g, TY_ARR, "carm_rt_arr_new", "0");
+                for (int i = 0; i < na; i++) {
+                    char args[110];
+                    snprintf(args, sizeof args, "%s, %s", arr.name, vals[i]);
+                    rt_call(g, TY_ANY, "carm_rt_arr_push", args);
+                }
+                snprintf(one, sizeof one, "%s", arr.name);
+            }
+            rt_call(g, TY_ANY, "carm_rt_yield", one);
+            return nil_val();
+        }
         if (f->cur_inl == 0) return fail_at(g, n, "yield in a method that is not called with a block here (unsupported)");
         inl_t *ctx = &f->inl[f->cur_inl - 1];
         if (!ctx->blk) return fail_at(g, n, "no block given (yield)");
@@ -2455,6 +2534,14 @@ static val_t gen_expr(gen_t *g, const pm_node_t *n, int want) {
         return gen_index_write(g, n);
     case PM_CASE_NODE: return gen_case(g, n, want);
     case PM_CLASS_NODE: return gen_class_def(g, n);
+    case PM_MODULE_NODE: return gen_class_def(g, n);
+    case PM_BEGIN_NODE:
+    case PM_RESCUE_MODIFIER_NODE: return gen_begin(g, n);
+    case PM_RETRY_NODE:
+        if (!f->retry[0]) return fail_at(g, n, "retry outside of rescue");
+        E(g, "  br %s()\n", f->retry);
+        f->dead = 1;
+        return nil_val();
     case PM_SELF_NODE: return self_value(g, n);
     case PM_INSTANCE_VARIABLE_READ_NODE: {
         char nm[64];
@@ -2564,6 +2651,159 @@ static val_t gen_stmts(gen_t *g, const pm_statements_node_t *st, int want) {
     return last;
 }
 
+static val_t gen_raise(gen_t *g, const pm_call_node_t *c, const pm_node_t *n) {
+    fn_t *f = g->cur;
+    uint32_t argc = c->arguments ? c->arguments->arguments.size : 0;
+    if (argc > 2) return unsupported(g, n, "raise with more than 2 arguments");
+    char a[2][48] = { "24", "24" };
+    for (uint32_t i = 0; i < argc; i++) {
+        val_t v = gen_expr(g, c->arguments->arguments.nodes[i], 1);
+        if (g->failed) return v;
+        to_any(g, v, a[i], sizeof a[i]);
+    }
+    if (argc == 0) {
+        if (f->rescued[0]) snprintf(a[0], sizeof a[0], "%s", f->rescued);
+        else {
+            val_t s = str_value(g, (const uint8_t *)"unhandled exception", 19);
+            snprintf(a[0], sizeof a[0], "%s", s.name);
+        }
+    }
+    char args[110];
+    snprintf(args, sizeof args, "%s, %s", a[0], a[1]);
+    rt_call(g, TY_ANY, "carm_rt_raise", args);
+    E(g, "  br %s()\n", handler_of(f));
+    f->dead = 1;
+    return nil_val();
+}
+
+/* stores the value of a finished arm and leaves for `to` */
+static void arm_end(gen_t *g, val_t v, int slot, const char *to) {
+    if (g->failed || g->cur->dead) return;
+    store_var(g, slot, box_val(g, v));
+    E(g, "  br %s()\n", to);
+}
+
+static void merge_defd(fn_t *f, unsigned char *acc, int *live) {
+    if (f->dead) return;
+    for (int i = 0; i < MAXV; i++) acc[i] = *live ? (unsigned char)(acc[i] && f->defd[i]) : f->defd[i];
+    *live = 1;
+}
+
+/* begin / rescue / else / ensure; a `rescue` modifier is passed as body_expr + mod_expr */
+static val_t gen_protect(gen_t *g, const pm_statements_node_t *body, const pm_node_t *body_expr, const pm_rescue_node_t *rc,
+                         const pm_node_t *mod_expr, const pm_statements_node_t *els, const pm_statements_node_t *ens) {
+    fn_t *f = g->cur;
+    int id = lbl(g);
+    char lb[24], lr[24], lf[24], name[32];
+    snprintf(lb, sizeof lb, "Bg%d", id);
+    snprintf(lr, sizeof lr, "Rs%d", id);
+    snprintf(lf, sizeof lf, "Fi%d", id);
+    snprintf(name, sizeof name, ".bv%d", id);
+    int slot = bind_var(g, name, mkval(TY_ANY, "8"));
+    char outer[24], retry0[24], rescued0[48];
+    memcpy(outer, f->handler, sizeof outer);
+    memcpy(retry0, f->retry, sizeof retry0);
+    memcpy(rescued0, f->rescued, sizeof rescued0);
+    int has_rescue = rc || mod_expr;
+    char after[24]; /* where exceptions go that this construct does not handle */
+    snprintf(after, sizeof after, "%s", ens ? lf : (outer[0] ? outer : "Lunw"));
+    unsigned char d0[MAXV], acc[MAXV];
+    snapshot(f, d0);
+    memcpy(acc, d0, sizeof acc);
+    int live = 0;
+    if (ens) f->ensure_depth++;
+
+    E(g, "  br %s()\n%s():\n", lb, lb);
+    snprintf(f->handler, sizeof f->handler, "%s", has_rescue ? lr : after);
+    val_t v = body_expr ? gen_expr(g, body_expr, 1) : gen_stmts(g, body, els ? 0 : 1);
+    snprintf(f->handler, sizeof f->handler, "%s", after);
+    if (!g->failed && !f->dead && els) v = gen_stmts(g, els, 1);
+    merge_defd(f, acc, &live);
+    arm_end(g, v, slot, lf);
+
+    if (has_rescue && !g->failed) {
+        f->dead = 0;
+        memcpy(f->defd, d0, sizeof d0);
+        E(g, "%s():\n", lr);
+        val_t ex = rt_call(g, TY_ANY, "carm_rt_exc_take", "");
+        snprintf(f->retry, sizeof f->retry, "%s", lb);
+        snprintf(f->rescued, sizeof f->rescued, "%s", ex.name);
+        for (const pm_rescue_node_t *r = rc; !g->failed && (r || mod_expr); r = r ? r->subsequent : NULL) {
+            int k = lbl(g);
+            f->dead = 0;
+            memcpy(f->defd, d0, sizeof d0);
+            uint32_t nc = r ? r->exceptions.size : 0;
+            for (uint32_t i = 0; i < (nc ? nc : 1) && !g->failed; i++) {
+                char cls[48] = "24", args[110];
+                if (nc) {
+                    val_t cv = gen_expr(g, r->exceptions.nodes[i], 1);
+                    if (g->failed) break;
+                    to_any(g, cv, cls, sizeof cls);
+                }
+                snprintf(args, sizeof args, "%s, %s", ex.name, cls);
+                val_t m = rt_call(g, TY_INT, "carm_rt_exc_match", args);
+                int z = tmp(g);
+                E(g, "  %%t%d = ne.i64 %s, 0\n  brif %%t%d, Cl%d(), Cn%d_%u()\nCn%d_%u():\n", z, m.name, z, k, k, i, k, i);
+            }
+            /* no class of this clause matched: try the next one */
+            int nx = lbl(g);
+            E(g, "  br Nx%d()\nCl%d():\n", nx, k);
+            if (r && r->reference) {
+                if (r->reference->type != PM_LOCAL_VARIABLE_TARGET_NODE) { unsupported(g, r->reference, "rescue => target"); break; }
+                char vn[64];
+                text_of(g, r->reference->location, vn, sizeof vn);
+                bind_var(g, vn, ex);
+            }
+            val_t rv = r ? gen_stmts(g, r->statements, 1) : gen_expr(g, mod_expr, 1);
+            merge_defd(f, acc, &live);
+            arm_end(g, rv, slot, lf);
+            E(g, "Nx%d():\n", nx);
+            f->dead = 0;
+            if (!r) break;
+        }
+        if (!g->failed) {
+            char args[80];
+            snprintf(args, sizeof args, "%s, 24", ex.name);
+            rt_call(g, TY_ANY, "carm_rt_raise", args);
+            E(g, "  br %s()\n", after);
+        }
+    }
+    memcpy(f->handler, outer, sizeof outer);
+    memcpy(f->retry, retry0, sizeof retry0);
+    memcpy(f->rescued, rescued0, sizeof rescued0);
+    if (ens) f->ensure_depth--;
+    if (g->failed) return nil_val();
+    if (!live && !ens) { f->dead = 1; return nil_val(); }
+
+    f->dead = 0;
+    memcpy(f->defd, acc, sizeof acc);
+    E(g, "%s():\n", lf);
+    if (ens) {
+        val_t saved = rt_call(g, TY_ANY, "carm_rt_exc_take", "");
+        gen_stmts(g, ens, 0);
+        if (g->failed || f->dead) return nil_val();
+        rt_call(g, TY_ANY, "carm_rt_exc_restore", saved.name);
+        /* go on unwinding if an exception is still in flight */
+        val_t p = rt_call(g, TY_INT, "carm_rt_pending", "");
+        int z = tmp(g), k = lbl(g);
+        E(g, "  %%t%d = ne.i64 %s, 0\n  brif %%t%d, %s(), En%d()\nEn%d():\n", z, p.name, z, handler_of(f), k, k);
+        if (!live) { E(g, "  br %s()\n", handler_of(f)); f->dead = 1; return nil_val(); }
+    }
+    return load_var(g, slot, TY_ANY);
+}
+
+static val_t gen_begin(gen_t *g, const pm_node_t *n) {
+    if (n->type == PM_RESCUE_MODIFIER_NODE) {
+        const pm_rescue_modifier_node_t *m = (const pm_rescue_modifier_node_t *)n;
+        return gen_protect(g, NULL, m->expression, NULL, m->rescue_expression, NULL, NULL);
+    }
+    const pm_begin_node_t *b = (const pm_begin_node_t *)n;
+    const pm_statements_node_t *els = b->else_clause ? b->else_clause->statements : NULL;
+    const pm_statements_node_t *ens = b->ensure_clause ? b->ensure_clause->statements : NULL;
+    if (!b->rescue_clause && !ens) return gen_stmts(g, b->statements, 1);
+    return gen_protect(g, b->statements, NULL, b->rescue_clause, NULL, els, ens);
+}
+
 static int ident_ok(const char *s) {
     if (!*s) return 0;
     size_t l = strlen(s);
@@ -2597,10 +2837,8 @@ static void compile_fn_once(gen_t *g, fn_t *f) {
         E(g, "  %%t%d = slotaddr %d\n  store.i64 %%t%d, %s\n", t, slot, t, incoming);
     }
     const pm_node_t *body = d->body;
-    if (!g->failed && body && body->type != PM_STATEMENTS_NODE) {
-        unsupported(g, body, "method body (begin/rescue/ensure)");
-    } else if (!g->failed) {
-        val_t v = gen_stmts(g, (const pm_statements_node_t *)body, 1);
+    if (!g->failed) {
+        val_t v = body && body->type == PM_BEGIN_NODE ? gen_begin(g, body) : gen_stmts(g, (const pm_statements_node_t *)body, 1);
         if (!g->failed && !f->dead) {
             if (f->ret_widen) v = box_val(g, v);
             unify_ret(g, f, (const pm_node_t *)d, v.ty);
@@ -2643,6 +2881,7 @@ static void assemble_fn(gen_t *g, fn_t *f) {
     for (int i = 0; i < f->nvars; i++) buf_printf(&g->funcs, "  slot %d: size=%d align=8\n", i, f->vars[i].size);
     if (f->is_main && g->needs_rt) {
         buf_printf(&g->funcs, "entry(%%argc: i32, %%argv: ptr):\n  %%rtinit = call @carm_rt_init(%%argv)\n");
+        if (g->exc) buf_printf(&g->funcs, "  %%excinit = call @carm_rt_exc_enable()\n");
     } else {
         buf_printf(&g->funcs, "entry(");
         for (int i = 0; i < f->nparams; i++) buf_printf(&g->funcs, "%s%%a%d: i64", i ? ", " : "", i);
@@ -2650,6 +2889,10 @@ static void assemble_fn(gen_t *g, fn_t *f) {
     }
     if (f->body.p) buf_printf(&g->funcs, "%s", f->body.p);
     if (f->is_main && !f->dead) buf_printf(&g->funcs, "  ret 0\n");
+    if (g->exc) {
+        if (f->is_main) buf_printf(&g->funcs, "Lunw():\n  %%uw = call @carm_rt_uncaught()\n  ret 1\n");
+        else buf_printf(&g->funcs, "Lunw():\n  ret 8\n");
+    }
     buf_printf(&g->funcs, "}\n\n");
 }
 
@@ -2662,7 +2905,7 @@ static void hex_global(buf_t *b, const char *name, const char *text) {
     buf_printf(b, "\")\n");
 }
 
-static void emit_prelude(buf_t *out) {
+static void emit_prelude(buf_t *out, int exc) {
     static const char MSG_OVF[] = "carm: Integer overflow (arbitrary-precision Integer is not implemented yet)\n";
     static const char MSG_ZERO[] = "divided by 0 (ZeroDivisionError)\n";
     buf_printf(out, "func @rt_write(i64, ptr, i64) -> i64 cc=c link=extern_decl\n");
@@ -2730,6 +2973,7 @@ static void emit_prelude(buf_t *out) {
             "  ret %%r\n"
             "}\n\n",
             ovf_ops[i][0], ovf_ops[i][1], ovf_ops[i][0]);
+    const char *zd = exc ? "  %x = call @carm_om_zero_div()\n  ret 0\n" : "  %x = call @carm_zerodiv()\n  unreachable\n";
     /* Ruby semantics: floor division, modulo takes the sign of the divisor */
     buf_printf(out,
         "func @carm_div(i64, i64) -> i64 cc=c {\n"
@@ -2739,8 +2983,7 @@ static void emit_prelude(buf_t *out) {
         "  %%z = eq.i64 %%b, 0\n"
         "  brif %%z, zd(), chk()\n"
         "zd():\n"
-        "  %%x = call @carm_zerodiv()\n"
-        "  unreachable\n"
+        "%s"
         "chk():\n"
         "  %%m1 = eq.i64 %%b1, -1\n"
         "  brif %%m1, neg1(), norm()\n"
@@ -2768,8 +3011,7 @@ static void emit_prelude(buf_t *out) {
         "  %%z = eq.i64 %%b, 0\n"
         "  brif %%z, zd(), chk()\n"
         "zd():\n"
-        "  %%x = call @carm_zerodiv()\n"
-        "  unreachable\n"
+        "%s"
         "chk():\n"
         "  %%m1 = eq.i64 %%b1, -1\n"
         "  brif %%m1, zero(), norm()\n"
@@ -2787,7 +3029,7 @@ static void emit_prelude(buf_t *out) {
         "  ret %%r2\n"
         "done():\n"
         "  ret %%r\n"
-        "}\n\n");
+        "}\n\n", zd, zd);
 }
 
 static void emit_rt_decls(buf_t *out) {
@@ -2807,7 +3049,11 @@ static void emit_rt_decls(buf_t *out) {
         "carm_rt_minmax_by(i64, i64, i64)", "carm_rt_group_by(i64, i64)", "carm_rt_range_eqq(i64, i64, i64, i64)", "carm_rt_class_open(i64, i64)", "carm_rt_def_method(i64, i64, ptr, i64, i64)",
         "carm_rt_def_smethod(i64, i64, ptr, i64, i64)", "carm_rt_attr(i64, i64, i64, i64)", "carm_rt_ivar_get(i64, i64)",
         "carm_rt_ivar_set(i64, i64, i64)", "carm_rt_const_get(i64)", "carm_rt_const_set(i64, i64)", "carm_rt_sendv(i64, i64, i64, ptr)",
-        "carm_rt_super(i64, i64, i64, i64, ptr)", "carm_rt_is_a_class(i64, i64)", "carm_rt_class_of(i64)", NULL
+        "carm_rt_super(i64, i64, i64, i64, ptr)", "carm_rt_is_a_class(i64, i64)", "carm_rt_class_of(i64)",
+        "carm_rt_module_open(i64)", "carm_rt_include(i64, i64)", "carm_rt_iter_prep(i64)", "carm_rt_yield(i64)",
+        "carm_rt_exc_enable()", "carm_rt_pending()", "carm_rt_exc_take()", "carm_rt_exc_restore(i64)",
+        "carm_rt_raise(i64, i64)", "carm_rt_exc_match(i64, i64)", "carm_rt_uncaught()",
+        "carm_om_zero_div()", NULL
     };
     for (int i = 0; DECLS[i]; i++) {
         const char *d = DECLS[i];
@@ -2833,7 +3079,15 @@ static int method_ok(gen_t *g, const pm_def_node_t *d, const pm_node_t *at) {
 
 /* records the methods, attributes and constants of a top-level class so that calls can be resolved */
 static int register_class(gen_t *g, const pm_node_t *n) {
+    pm_class_node_t view;
     const pm_class_node_t *cn = (const pm_class_node_t *)n;
+    if (n->type == PM_MODULE_NODE) {
+        const pm_module_node_t *mn = (const pm_module_node_t *)n;
+        memset(&view, 0, sizeof view);
+        view.constant_path = mn->constant_path;
+        view.body = mn->body;
+        cn = &view;
+    }
     if (cn->constant_path->type != PM_CONSTANT_READ_NODE) { unsupported(g, n, "namespaced class name"); return 0; }
     char name[64], sup[64] = "";
     text_of(g, cn->constant_path->location, name, sizeof name);
@@ -2886,8 +3140,14 @@ static int register_class(gen_t *g, const pm_node_t *n) {
                         cls_add_method(c, dn, 0);
                     }
                 }
-            } else if (strcmp(mn, "include") == 0 || strcmp(mn, "extend") == 0 || strcmp(mn, "prepend") == 0) {
-                unsupported(g, s, "modules (include / extend) are not supported yet");
+            } else if (strcmp(mn, "include") == 0) {
+                for (uint32_t k = 0; cc->arguments && k < cc->arguments->arguments.size; k++) {
+                    const pm_node_t *a = cc->arguments->arguments.nodes[k];
+                    if (a->type != PM_CONSTANT_READ_NODE || c->ninc >= 8) { unsupported(g, a, "include argument"); return 0; }
+                    text_of(g, a->location, c->inc[c->ninc++], 64);
+                }
+            } else if (strcmp(mn, "extend") == 0 || strcmp(mn, "prepend") == 0) {
+                unsupported(g, s, "extend / prepend are not supported yet");
                 return 0;
             }
         } else if (s->type == PM_CONSTANT_WRITE_NODE) {
@@ -2929,6 +3189,9 @@ char *carm_compile(const char *path, const uint8_t *source, size_t len, int *nee
     g.parser = parser;
     g.src = source;
     g.path = path;
+    /* textual test: a false positive only costs the extra checks */
+    for (size_t i = 0; i + 5 <= len; i++)
+        if (!memcmp(source + i, "raise", 5) || (i + 6 <= len && (!memcmp(source + i, "rescue", 6) || !memcmp(source + i, "ensure", 6)))) { g.exc = 1; g.needs_rt = 1; break; }
 
     int nerr = 0;
     for (const pm_diagnostic_t *d = pm_parser_errors_first(parser); d; d = pm_diagnostic_next(d)) {
@@ -2943,7 +3206,7 @@ char *carm_compile(const char *path, const uint8_t *source, size_t len, int *nee
         if (st) {
             for (uint32_t i = 0; i < st->body.size && !g.failed; i++) {
                 const pm_node_t *s = st->body.nodes[i];
-                if (s->type == PM_CLASS_NODE) { if (!register_class(&g, s)) break; continue; }
+                if (s->type == PM_CLASS_NODE || s->type == PM_MODULE_NODE) { if (!register_class(&g, s)) break; continue; }
                 if (s->type != PM_DEF_NODE) continue;
                 const pm_def_node_t *d = (const pm_def_node_t *)s;
                 char name[64];
@@ -2994,7 +3257,7 @@ char *carm_compile(const char *path, const uint8_t *source, size_t len, int *nee
             assemble_fn(&g, main_fn);
             buf_t out = {0};
             buf_printf(&out, "; generated by carm %s from %s\n", CARM_VERSION, path);
-            emit_prelude(&out);
+            emit_prelude(&out, g.exc);
             if (g.needs_rt) emit_rt_decls(&out);
             if (needs_runtime) *needs_runtime = g.needs_rt;
             if (g.data.p) buf_printf(&out, "%s\n", g.data.p);

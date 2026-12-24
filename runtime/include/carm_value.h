@@ -88,6 +88,8 @@ typedef struct carm_class {
     int64_t nmethods, cmethods;
     carm_method *smethods; /* singleton (class-level) methods */
     int64_t nsmethods, csmethods;
+    struct carm_class *inc[8]; /* included modules, in include order */
+    int ninc, is_module;
 } carm_class;
 
 typedef struct {
